@@ -1,22 +1,22 @@
 import type { EnhancedSuspenseProps } from "./types/types.js";
 import ESServerComponent from "./e-s-server-component.js";
 import ESClientComponent from "./e-s-client-component.js";
-import type { ReactNode } from "react";
+// import type { ReactNode } from "react";
 
-const ErrorMessage = ({ children }: { children: ReactNode }) => (
-  <div
-    style={{
-      color: "#ff0000",
-      padding: "1rem",
-      border: "2px solid #ff0000",
-      backgroundColor: "#fff0f0",
-      borderRadius: "4px",
-      fontFamily: "monospace",
-    }}
-  >
-    {children}
-  </div>
-);
+// const ErrorMessage = ({ children }: { children: ReactNode }) => (
+//   <div
+//     style={{
+//       color: "#ff0000",
+//       padding: "1rem",
+//       border: "2px solid #ff0000",
+//       backgroundColor: "#fff0f0",
+//       borderRadius: "4px",
+//       fontFamily: "monospace",
+//     }}
+//   >
+//     {children}
+//   </div>
+// );
 
 /**
  * @see https://www.npmjs.com/package/react-enhanced-suspense - Package documentation.
@@ -59,19 +59,19 @@ const ErrorMessage = ({ children }: { children: ReactNode }) => (
  * ```
  */
 const EnhancedSuspense = <T,>(props: EnhancedSuspenseProps<T>) => {
-  const isServerEnvironment = typeof window === "undefined";
+  // const isServerEnvironment = typeof window === "undefined";
 
   const {
     onError,
     timeouts,
-    onSuccess,
-    onRetryFallback,
-    retryBackoff,
+    // onSuccess,
+    // onRetryFallback,
+    // retryBackoff,
     resourceId,
     children,
     retry,
     cache,
-    productionPropsErrorFallback,
+    // productionPropsErrorFallback,
   } = props;
 
   const isClientComponent =
@@ -82,30 +82,30 @@ const EnhancedSuspense = <T,>(props: EnhancedSuspenseProps<T>) => {
     cache ||
     typeof children === "function";
 
-  const isFunctionAsProp =
-    onSuccess ||
-    typeof children === "function" ||
-    onRetryFallback ||
-    typeof retryBackoff === "function" ||
-    onError;
+  // const isFunctionAsProp =
+  //   onSuccess ||
+  //   typeof children === "function" ||
+  //   onRetryFallback ||
+  //   typeof retryBackoff === "function" ||
+  //   onError;
 
-  const usingInvalidCombo =
-    isServerEnvironment && isClientComponent && isFunctionAsProp;
+  // const usingInvalidCombo =
+  //   isServerEnvironment && isClientComponent && isFunctionAsProp;
 
-  if (usingInvalidCombo) {
-    const errorMessage = [
-      "🚨⚠️ EnhancedSuspense - Invalid Use Of Props In Server Environment:",
-      "Add 'use client' Directive Or Remove Some Props. ⚠️🚨",
-    ].join("\n");
+  // if (usingInvalidCombo) {
+  //   const errorMessage = [
+  //     "🚨⚠️ EnhancedSuspense - Invalid Use Of Props In Server Environment:",
+  //     "Add 'use client' Directive Or Remove Some Props. ⚠️🚨",
+  //   ].join("\n");
 
-    console.error(errorMessage);
+  //   console.error(errorMessage);
 
-    return process.env.NODE_ENV !== "production" ? (
-      <ErrorMessage>{errorMessage}</ErrorMessage>
-    ) : (
-      productionPropsErrorFallback ?? null
-    );
-  }
+  //   return process.env.NODE_ENV !== "production" ? (
+  //     <ErrorMessage>{errorMessage}</ErrorMessage>
+  //   ) : (
+  //     productionPropsErrorFallback ?? null
+  //   );
+  // }
 
   if (isClientComponent) {
     return <ESClientComponent {...props} />;

@@ -11,7 +11,7 @@ type ESServerComponentWithOnSuccessProps<T> = {
   cacheVersion?: number | undefined;
   cachePersist?: boolean | undefined;
   fallback?: ReactNode | undefined;
-  productionPropsErrorFallback?: ReactNode | undefined;
+  // productionPropsErrorFallback?: ReactNode | undefined;
   cache?: boolean | undefined;
   retry?: boolean | undefined;
   onError?: undefined;
@@ -35,7 +35,7 @@ type ESServerComponentNoOnSuccessProps<T> = {
   retryBackoff?: "exponential" | "linear" | undefined;
   onRetryFallback?: undefined;
   fallback?: ReactNode | undefined;
-  productionPropsErrorFallback?: ReactNode | undefined;
+  // productionPropsErrorFallback?: ReactNode | undefined;
   cache?: boolean | undefined;
   retry?: boolean | undefined;
   onError?: undefined;
@@ -58,7 +58,7 @@ type ESClientComponentWithOnSuccessProps<T> = {
   cacheVersion?: number | undefined;
   cachePersist?: boolean | undefined;
   fallback?: ReactNode | undefined;
-  productionPropsErrorFallback?: ReactNode | undefined;
+  // productionPropsErrorFallback?: ReactNode | undefined;
   cache?: boolean | undefined;
   retry?: boolean | undefined;
   onError?: ((error: Error) => ReactNode) | undefined;
@@ -82,7 +82,7 @@ type ESClientComponentNoOnSuccessProps<T> = {
   cacheVersion?: number | undefined;
   cachePersist?: boolean | undefined;
   fallback?: ReactNode | undefined;
-  productionPropsErrorFallback?: ReactNode | undefined;
+  // productionPropsErrorFallback?: ReactNode | undefined;
   cache?: boolean | undefined;
   retry?: boolean | undefined;
   onError?: ((error: Error) => ReactNode) | undefined;
