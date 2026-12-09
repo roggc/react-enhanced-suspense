@@ -10,6 +10,7 @@ A zero-dependency React 19 component that enhances React's `Suspense` with decla
 - [Usage](#usage)
   - [Async Resource Factory & `resourceId`](#async-resource-factory--resourceid)
   - [React 19 Server Functions (Dinou, Next.js, etc.)](#react-19-server-functions-dinou-nextjs-etc)
+  - [Server-Driven Invalidation (The Dinou Pattern)](#server-driven-invalidation-the-dinou-pattern)
   - [Promise Resolution Handling (`onSuccess`)](#promise-resolution-handling-onsuccess)
   - [React Context as `children`](#react-context-as-children)
   - [Error Handling (`onError` & `onCatch`)](#error-handling-onerror--oncatch)
@@ -138,6 +139,73 @@ export default function TodosPage({ filter }: { filter: string }) {
 #### Note on Next.js Server Actions (`"use server"`)
 
 You **can** wrap Next.js Server Action calls with `EnhancedSuspense` in Client Components as well (`{() => getUserAction(id)}`), since Server Actions return a `Promise`. Keep in mind Next.js-specific caveats: Next.js executes client-invoked Server Actions sequentially over `POST` (without HTTP caching) and recommends using them primarily for mutations, while recommending passing promises from Server Components or calling Route Handlers (`fetch`) for parallel client-side data fetching.
+
+### Server-Driven Invalidation (The Dinou Pattern)
+
+In React 19 frameworks where Server Functions can return React Server Components and Client Components (such as **[Dinou](https://dinou.dev)**), mutations on the server can directly orchestrate which parts of the UI should refetch—with **no global state manager (Jotai, Zustand, etc.) and no manual refetch counter keys**.
+
+1. **Create a single reusable `<Invalidate />` Client Component:**
+
+```tsx
+"use client";
+
+import { startTransition, useEffect, useRef } from "react";
+import { cacheAPI, type ResourceId } from "react-enhanced-suspense";
+
+export function Invalidate({ resourceId }: { resourceId: ResourceId }) {
+  const ranRef = useRef(false);
+
+  useEffect(() => {
+    if (ranRef.current) return;
+    ranRef.current = true;
+    // Wrapping in startTransition keeps the current UI visible while refetching
+    startTransition(() => {
+      cacheAPI.invalidate(resourceId);
+    });
+  }, [resourceId]);
+
+  return null;
+}
+```
+
+2. **Have your mutation Server Function return `<Invalidate />` with a unique `key`:**
+
+```tsx
+"use server";
+
+import { Invalidate } from "@/components/invalidate";
+
+export async function addTodo(title: string) {
+  await db.todos.create({ title });
+  // The server decides which resources were affected—no client coupling!
+  // Pass a unique `key` so consecutive mutations remount and re-run the effect.
+  return <Invalidate key={crypto.randomUUID()} resourceId="todos" />;
+}
+```
+
+3. **Fetch declaratively anywhere in the tree with `EnhancedSuspense`:**
+
+```tsx
+"use client";
+
+import Suspense from "react-enhanced-suspense";
+import { getTodos } from "@/server-functions/todos";
+
+export function TodoList() {
+  return (
+    <Suspense resourceId="todos" fallback="Loading todos...">
+      {() => getTodos()}
+    </Suspense>
+  );
+}
+```
+
+When the mutation finishes and React renders the returned `<Invalidate />` component, `cacheAPI.invalidate("todos")` triggers every mounted `<Suspense resourceId="todos">` to refetch automatically (whether `cache` is enabled or not), while `startTransition` keeps the previous list visible until the updated result arrives.
+
+> **Why this works so well**:
+> - **Zero extra stores or counter keys**: You don't need global atoms/stores just to bump a key, and if you enable `cache`, invalidating `"todos"` replaces the entry cleanly instead of accumulating `"todos-1"`, `"todos-2"`, etc. in memory.
+> - **Multi-resource invalidation**: A single mutation can return multiple `<Invalidate />` elements (e.g. `"todos"` and `"stats"`).
+> - **Pairs seamlessly with real UI state**: When you do have shared client state (such as filters), simply include it in `resourceId={["todos", filter]}`.
 
 ### Promise Resolution Handling (`onSuccess`)
 
