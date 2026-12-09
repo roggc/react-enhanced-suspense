@@ -1,304 +1,185 @@
 # react-enhanced-suspense
 
-A React 19 component that enhances React's `Suspense` with optional features like promise resolved values handling (`onSuccess`), error handling (`onError`), retry functionality of failing promises (`retry`), caching (`cache`), and timeout fallbacks (`timeouts`).
+A zero-dependency React 19 component that enhances React's `Suspense` with declarative async resource factories (`() => Promise<T>`), deterministic `resourceId` refetching, `AbortSignal` cancellation, retries with backoff, progressive timeout fallbacks, error boundaries with manual retry, and reactive caching.
 
 ## Table of Contents
 
 - [Installation](#installation)
-- [Usage](#usage)
+- [Quick Start](#quick-start)
 - [Key Features](#key-features)
-- [React's `Suspense` (only `fallback` and/or `children` props)](#reacts-suspense-only-fallback-andor-children-props)
-  - [React Context as `children` in React's Suspense](#react-context-as-children-in-reacts-suspense)
-- [Promise Resolution Handling With `onSuccess`](#promise-resolution-handling-with-onsuccess)
-  - [React `Context` Example](#react-context-example)
-- [Error Handling With `onError` (\*RCC Only)](#error-handling-with-onerror-rcc-only)
-- [Retry Functionality With `retry` (\*RCC Only)](#retry-functionality-with-retry-rcc-only)
-- [Caching With `cache` and `resourceId`](#caching-with-cache-and-resourceid)
-- [Timeout Fallbacks With `timeouts` And `timeoutFallbacks`](#timeout-fallbacks-with-timeouts-and-timeoutfallbacks)
-- [All Props Can Be Used Together In RCC (React Client Components)](#all-props-can-be-used-together-in-rcc-react-client-components)
-- [Invalid Combination Of Props In RSC (React Server Components)](#invalid-combination-of-props-in-rsc-react-server-components)
-  - [Quick Reference Table](#quick-reference-table)
-- [`children`, The Resource Prop](#children-the-resource-prop)
-- [The `resourceId` Prop](#the-resourceid-prop)
+- [Usage](#usage)
+  - [Async Resource Factory & `resourceId`](#async-resource-factory--resourceid)
+  - [Promise Resolution Handling (`onSuccess`)](#promise-resolution-handling-onsuccess)
+  - [React Context as `children`](#react-context-as-children)
+  - [Error Handling (`onError` & `onCatch`)](#error-handling-onerror--oncatch)
+  - [Retries & Backoff (`retry`, `shouldRetry`)](#retries--backoff-retry-shouldretry)
+  - [Caching, Deduplication & Invalidation (`cache`, `cacheAPI`)](#caching-deduplication--invalidation-cache-cacheapi)
+  - [Progressive Timeout Fallbacks (`timeouts`)](#progressive-timeout-fallbacks-timeouts)
+  - [Combining All Props](#combining-all-props)
+- [RSC vs RCC Compatibility](#rsc-vs-rcc-compatibility)
 - [The `cacheAPI`](#the-cacheapi)
 - [Props Reference](#props-reference)
+- [Migrating from v5 to v6](#migrating-from-v5-to-v6)
 - [Requirements](#requirements)
 - [License](#license)
 
 ## Installation
 
-To install the package, run:
-
 ```bash
 npm i react-enhanced-suspense
 ```
 
-## Usage
+## Quick Start
 
-You can import the component in two ways:
+Import as a drop-in replacement for React's `Suspense` (default import) or explicitly as `EnhancedSuspense` (named import):
 
-- **Named import**: Use this if you prefer explicit names:
+```tsx
+"use client";
 
-  ```typescript
-  import { EnhancedSuspense } from "react-enhanced-suspense";
-  ```
+import Suspense from "react-enhanced-suspense";
+// or: import { EnhancedSuspense, cacheAPI } from "react-enhanced-suspense";
 
-- **Default import**: Use this for a shorter, more familiar syntax (like React’s `Suspense`):
+export default function UserProfile({ userId }: { userId: string }) {
+  return (
+    <Suspense
+      resourceId={["user-profile", userId]}
+      fallback="Loading profile..."
+      onSuccess={(user) => <div>Hello, {user.name}!</div>}
+      onError={(error, retry) => (
+        <div>
+          <p>Failed: {error.message}</p>
+          <button onClick={retry}>Retry</button>
+        </div>
+      )}
+    >
+      {({ signal }) => fetchUser(userId, { signal })}
+    </Suspense>
+  );
+}
+```
 
-  ```typescript
-  import Suspense from "react-enhanced-suspense";
-  ```
-
-Both are the same component under the hood. Pick the one that suits your project!
-
-This component can be used as a substitute for React's `Suspense`.
+Whenever `resourceId` changes, any pending request's `AbortSignal` is aborted and the resource immediately refetches without flashing stale data.
 
 ## Key Features
 
-- **Promise Resolution Handling**: Use `onSuccess` to transform resolved promise or React Context values.
+- **Declarative Resource Factories**: Pass `{() => serverFunc(arg1, arg2)}` or `{({ signal }) => fetch(url, { signal })}` directly as `children`. Factories are stabilized across unrelated parent re-renders and re-evaluated when `resourceId` changes.
+- **Flexible `resourceId` Keys**: Accepts a `string` or a tuple/array of dependencies (e.g. `["users", userId, { page }]`), serialized deterministically regardless of object key order.
+- **Automatic Cancellation & Race-Condition Safety**: Passes an `AbortSignal` to factory functions, cancels pending `retryDelay` timers on unmount or key change, and guarantees stale responses never overwrite newer ones.
+- **Error Boundaries with Recovery**: `onError={(error, retry) => ...}` provides a one-click `retry()` callback to reset the boundary and refetch, plus `onCatch` for error logging (e.g. Sentry).
+- **Configurable Retries**: `retry`, `retryCount`, `retryDelay`, `retryBackoff` (`"linear"`, `"exponential"`, or custom function), `shouldRetry(error, attempt)`, and `onRetryFallback(attempt)`.
+- **Smart Caching & In-Flight Deduplication**: O(1) LRU memory cache, optional `localStorage` persistence (`cachePersist`), persistent `cacheVersion` invalidation across reloads, synchronous cache hits (zero fallback flicker), in-flight request deduplication across sibling components, SSR-safe by default, and reactive `cacheAPI.invalidate(resourceId)`.
+- **Progressive Timeout Fallbacks**: `timeouts` and `timeoutFallbacks` automatically mount only while suspended, stop when resolved, reset on `resourceId` changes, and tolerate inline array literals.
+- **RSC-Compatible Baseline**: When only `fallback`, `children` (non-function), and/or `onSuccess` are passed, it renders as a pure Server Component wrapper.
 
-- **(\*)Error Handling**: Use `onError` to wrap React's `Suspense` in an `ErrorBoundary` for custom error rendering **(RCC only)**.
+## Usage
 
-- **(\*)Retry Functionality**: Automatically retry failed promises with `retry`, configurable with `retryCount`, `retryDelay`, `retryBackoff`, and `onRetryFallback` **(RCC only)**.
+### Async Resource Factory & `resourceId`
 
-- **Caching**: Store promise results in memory or `localStorage` (or any custom storage) with `cache`, `resourceId`, `cacheTTL`, `cacheVersion`, and `cachePersist`.
+Pass a factory function `() => Promise<T>` (or `({ signal }) => Promise<T>`) together with a `resourceId`:
 
-- **Timeout Fallbacks**: Update the fallback UI dynamically with `timeouts` and `timeoutFallbacks` for long-running operations.
-
-- **React's `Suspense`**: This component is React's `Suspense` when only `fallback` or `children` props are used.
-
-- **TypeScript Support**: Fixes TypeScript errors when using React Context with `Suspense`, unlike React’s native `Suspense`.
-
-**(\*)**: These props can only be used in **React Client Components**.
-
-## React's `Suspense` (only `fallback` and/or `children` props)
-
-```typescript
-import Suspense from "react-enhanced-suspense";
-
-export default function Component({ promise }: { promise: Promise<string> }) {
-  return (
-    <>
-      <div>Hey</div>
-      <div>
-        <Suspense fallback="Loading...">{promise}</Suspense>
-      </div>
-    </>
-  );
-}
-```
-
-Can be used either in RCC or RSC.
-
-### React Context as `children` in React's Suspense
-
-`EnhancedSuspense` fixes a Typescript error that appears when using React Context as `children` in React's `Suspense`:
-
-```typescript
+```tsx
 "use client";
 
+import { useState } from "react";
 import Suspense from "react-enhanced-suspense";
-import { createContext, Suspense as ReactSuspense } from "react";
 
-const MyContext = createContext("Default value");
+export default function Orders({ customerId }: { customerId: string }) {
+  const [status, setStatus] = useState("open");
 
-export default function ShowContext() {
   return (
     <>
-      <Suspense>{MyContext}</Suspense> // <-- No Typescript error
-      <ReactSuspense>{MyContext}</ReactSuspense> // <-- Typescript error: Type 'Context<string>' is not assignable to type 'ReactNode'.
+      <button onClick={() => setStatus("closed")}>Show closed</button>
+      <Suspense
+        resourceId={["orders", customerId, { status }]}
+        fallback="Loading orders..."
+      >
+        {() => getOrders(customerId, status)}
+      </Suspense>
     </>
   );
 }
 ```
 
-## Promise Resolution Handling With `onSuccess`
+> **Tip**: Always prefer a factory function `{() => fetchData()}` over creating a `new Promise(...)` directly in render when using `resourceId`, `cache`, or `retry`. A factory ensures the async work only runs when actually needed (never on cache hits or unrelated re-renders).
+>
+> **Note on Next.js Server Actions (`"use server"`)**: Next.js sends Server Functions over `POST` and recommends them primarily for mutations rather than initial data fetching. `EnhancedSuspense` works with any promise-returning function (`fetch`, RPC clients, TanStack Start server functions, tRPC, or Server Actions when intentional).
 
-```typescript
+### Promise Resolution Handling (`onSuccess`)
+
+Use `onSuccess` to transform resolved Promise or React Context values into JSX. Works in both RCC and RSC when no client-only props are used:
+
+```tsx
 import Suspense from "react-enhanced-suspense";
 
-export default function Component({ promise }: { promise: Promise<string[]> }) {
+export default function UserList({ promise }: { promise: Promise<string[]> }) {
   return (
-    <>
-      <div>Hey</div>
-      <div>
-        <Suspense
-          fallback="Loading..."
-          onSuccess={(data) => data.map((item) => <div key={item}>{item}</div>)}
-        >
-          {promise}
-        </Suspense>
-      </div>
-    </>
+    <Suspense
+      fallback="Loading..."
+      onSuccess={(users) => users.map((u) => <div key={u}>{u}</div>)}
+    >
+      {promise}
+    </Suspense>
   );
 }
 ```
 
-**Can be used either in RCC or RSC.**
+### React Context as `children`
 
-### React `Context` Example
+`EnhancedSuspense` supports React Context directly as a `Usable` resource without TypeScript errors:
 
-`EnhancedSuspense` also supports React Context as a `Usable` resource (`children` prop):
-
-```typescript
+```tsx
 "use client";
 
-import Suspense from "react-enhanced-suspense";
 import { createContext } from "react";
-
-const MyContext = createContext("Default value");
-
-export default function Context() {
-  return (
-    <Suspense onSuccess={(value) => <div>Context value: {value}</div>}>
-      {MyContext}
-    </Suspense>
-  );
-}
-```
-
-This renders `Context value: Default value`.
-
-## Error Handling With `onError` (\*RCC Only)
-
-```typescript
-"use client";
-
 import Suspense from "react-enhanced-suspense";
 
-export default function Component() {
-  return (
-    <Suspense onError={(error) => <div>{error.message}</div>}>
-      {
-        new Promise((resolve, reject) =>
-          setTimeout(() => reject("Failed"), 1000)
-        )
-      }
-    </Suspense>
-  );
-}
-```
+const ThemeContext = createContext("dark");
 
-The `onError` prop wraps React's `Suspense` in an `ErrorBoundary` component for custom error rendering. It always expects an `Error` object, no matter what the rejected value of the promise is.
-
-**Can only be used in RCC.**
-
-## Retry Functionality With `retry` (\*RCC Only)
-
-With `EnhancedSuspense` you can automatically retry failed promises with configurable options:
-
-```typescript
-"use client";
-
-import Suspense from "react-enhanced-suspense";
-
-export default function Component() {
+export default function ShowTheme() {
   return (
     <>
-      <div>Hey</div>
-      <Suspense
-        retry
-        retryCount={10} // number of retries; default: 1
-        retryDelay={500} // delay between retries in ms; default: 0
-        retryBackoff="linear" // backoff for retries; default: undefined
-        onRetryFallback={(attempt) => <div>{`Retrying ${attempt}...`}</div>} // fallback to show in each retry attempt; default: undefined
-        fallback="Loading..." // fallback to show on first attempt
-      >
-        {() =>
-          new Promise<string[]>((resolve, reject) => {
-            setTimeout(() => {
-              if (Math.random() > 0.7) {
-                resolve(["Roger", "Alex"]);
-              } else {
-                reject("Fail on data fetching");
-              }
-            }, 1000);
-          })
-        }
+      <Suspense>{ThemeContext}</Suspense>
+      <Suspense onSuccess={(theme) => <div>Theme: {theme}</div>}>
+        {ThemeContext}
       </Suspense>
     </>
   );
 }
 ```
 
-When using `retry`, the resource (the `children` prop) should be a function returning a promise, rather than a promise itself. If not, the retries will be on the same initially rejected promise and would have no effect.
+### Error Handling (`onError` & `onCatch`)
 
-`retryBackoff` admits the following values: `linear`, `exponential`, or a function with signature `(attemptIndex:number, retryDelay:number)=>number`.
+`onError` wraps the content in an `ErrorBoundary` and provides both the normalized `Error` and a `retry` callback. Use `onCatch` for side-effect error reporting (runs inside `componentDidCatch`, never during render):
 
-**Works only in RCC.**
+```tsx
+"use client";
 
-## Caching With `cache` and `resourceId`
-
-Cache promise results with `cache` and `resourceId` props:
-
-```typescript
 import Suspense from "react-enhanced-suspense";
-
-export default function Component() {
-  return (
-    <>
-      <div>Hey</div>
-      <Suspense
-        cache
-        cacheTTL={2000} // expiration time in ms for the cache; default: undefined
-        cacheVersion={1} // number, when this changes invalidates cache; default: undefined
-        cachePersist // whether to persist or not cache in localStorage; default: false
-        resourceId="my-promise" // the id of the resource; without it the cache takes no effect
-      >
-        {
-          new Promise<string[]>((resolve, reject) => {
-            setTimeout(() => {
-              if (Math.random() > 0.2) {
-                resolve(["Roger", "Alex"]);
-              } else {
-                reject("Fail on data fetching");
-              }
-            }, 1000);
-          })
-        }
-      </Suspense>
-    </>
-  );
-}
-```
-
-Can be used either in RCC or RSC.
-
-## Timeout Fallbacks With `timeouts` And `timeoutFallbacks`
-
-Update fallback UI for long-running operations:
-
-```typescript
-import Suspense from "react-enhanced-suspense";
-
-const VERY_LONG_TIME = 15000;
 
 export default function Component() {
   return (
     <Suspense
+      resourceId="posts"
       fallback="Loading..."
-      timeouts={[3000, 6000, 10000]}
-      timeoutFallbacks={[
-        "Still working...",
-        "Taking longer...",
-        <div style={{ color: "green" }}>Almost there...</div>,
-      ]}
+      onCatch={(error, info) => reportErrorToSentry(error, info)}
+      onError={(error, retry) => (
+        <div>
+          <p>{error.message}</p>
+          <button onClick={retry}>Try again</button>
+        </div>
+      )}
     >
-      {
-        new Promise<string>((resolve) =>
-          setTimeout(() => resolve("Done"), VERY_LONG_TIME)
-        )
-      }
+      {({ signal }) => fetchPosts({ signal })}
     </Suspense>
   );
 }
 ```
 
-Can be used either in the RCC or RSC.
+Normal `ReactNode` children (`<MyComponent count={count} />`) and dynamic `Promise` props passed with `onError` or `timeouts` (without `resourceId`/`cache`/`retry`) continue updating normally on re-renders and are never frozen.
 
-## All Props Can Be Used Together In RCC (React Client Components)
+### Retries & Backoff (`retry`, `shouldRetry`)
 
-```typescript
+```tsx
 "use client";
 
 import Suspense from "react-enhanced-suspense";
@@ -307,349 +188,201 @@ export default function Component() {
   return (
     <Suspense
       retry
-      retryCount={15}
-      onRetryFallback={(attempt) => <div>{`Retry ${attempt}...`}</div>}
-      cache
-      cacheTTL={2000}
-      resourceId="my-promise"
-      onError={(error) => <div>{error.message}</div>}
-      onSuccess={(value) => value.map((item) => <div key={item}>{item}</div>)}
+      retryCount={3}
+      retryDelay={500}
+      retryBackoff="exponential" // "linear" | "exponential" | (attempt, delay) => ms
+      shouldRetry={(error) => (error as { status?: number })?.status !== 404}
+      onRetryFallback={(attempt) => <div>{`Retrying (${attempt})...`}</div>}
       fallback="Loading..."
-      timeouts={[1000, 2000, 3000]}
-      timeoutFallbacks={["Three...", "Two...", "One..."]}
     >
-      {() =>
-        new Promise<string[]>((resolve, reject) => {
-          setTimeout(() => {
-            if (Math.random() > 0.9) {
-              resolve(["Roger", "Alex"]);
-            } else {
-              reject("Fail on data fetching");
-            }
-          }, 4000);
-        })
-      }
+      {({ signal }) => fetchData({ signal })}
     </Suspense>
   );
 }
 ```
 
-`onRetryFallback` takes precedence over `timeouts` and `timeoutFallbacks`. In the component above, from 0 to 1s, `Loading...` will render. From 1s to 2s, `Three...`; from 2s to 3s, `Two...`; from 3s to 4s, `One...`. Then, if promise is rejected, `Retry 1...` will render for 4s, then, if rejected again, `Retry 2...`, and so on, until promise is resolved or the number of retries are 15.
+### Caching, Deduplication & Invalidation (`cache`, `cacheAPI`)
 
-As always, when `retry` is used, `children`, the resource, should be a function returning a promise.
+Enable caching by passing `cache` alongside a `resourceId`:
 
-## Invalid Combination Of Props In RSC (React Server Components)
-
-When used in a RSC, there are certain combination of props which are not allowed. This happens when the component itself (`EnhancedSuspense`) is a RCC and has props which are functions. For example, **`resourceId` turns `EnhancedSuspense` into a Client Component**. If we use then `onSuccess`, this is not allowed in a RSC, because **functions are not serializable**.
-
-```typescript
-// In a RSC
-{
-  /* resourceId + onSuccess: ❌ BAD (EnhancedSuspense is a RCC + Function) */
-}
-<Suspense resourceId="my-resource" onSuccess={(data) => <div>{data}</div>}>
-  {promise}
-</Suspense>;
-```
-
-When this happens, that `EnhancedSuspense` is a RCC and is used in a RSC passing some prop as a function, the **app will crash**.
-
-**Other props that turns the `EnhancedSuspense` into a RCC, apart from `resourceId`, are `timeouts`, `onError`, `retry`, `cache`, and when `children` (the resource) is a function**. So when using `onError`, or `children` as a function, the `EnhancedSuspense` cannot be used in a RSC (because it's a RCC with props as functions).
-
-But a RCC can be used in a RSC when no props are functions. For example, this is allowed in a RSC:
-
-```typescript
-// In a RSC
-{
-  /* timeouts: ✅ EnhancedSuspense is a RCC, no props as functions */
-}
-<Suspense
-  fallback="Loading..."
-  timeouts={[3000, 6000, 10000]}
-  timeoutFallbacks={[
-    <div>Timeout 1</div>,
-    <div>Timeout 2</div>,
-    <div>Timeout 3</div>,
-  ]}
->
-  {promise}
-</Suspense>;
-```
-
-`onSuccess` **doesn't turn `EnhancedSuspense` into a RCC**. So, despite it is a function, it can be used in a RSC:
-
-```typescript
-// In a RSC
-{
-  /* onSuccess: ✅ EnhancedSuspense is a RSC */
-}
-<Suspense fallback="Loading..." onSuccess={(data) => <div>{data}</div>}>
-  {promise}
-</Suspense>;
-```
-
-`cache` can also be used in a RSC if `children` is not a function (remember that `cache` only works with `resourceId`):
-
-```typescript
-// In a RSC
-{
-  /* cache + resourceId: ✅ EnhancedSuspense is a RCC, no props as functions */
-}
-<Suspense fallback="Loading..." cache resourceId="my-promise" cachePersist>
-  {promise}
-</Suspense>;
-```
-
-Because `retry`, in order to work properly, requires `children` to be a function, cannot be used in a RSC, and only in a RCC.
-
-### Quick Reference Table
-
-| Props                     | EnhancedSuspense is a RCC | Allowed in a RSC                                      |
-| ------------------------- | ------------------------- | ----------------------------------------------------- |
-| `children` as a function  | ✅                        | ❌                                                    |
-| `onError`                 | ✅                        | ❌                                                    |
-| `timeouts`                | ✅                        | ✅ if no props as function (e.g. ❌ with `onSuccess`) |
-| `resourceId`              | ✅                        | ✅ if no props as function (e.g. ❌ with `onSuccess`) |
-| `retry`                   | ✅                        | ❌ because used with `children` as a function         |
-| `cache`                   | ✅                        | ✅ if no props as function (e.g. ❌ with `onSuccess`) |
-| `onSuccess`               | ❌                        | ✅                                                    |
-| `fallback`                | ❌                        | ✅                                                    |
-| `children` not a function | ❌                        | ✅                                                    |
-
-In a RCC all props are allowed.
-
-## `children`, The Resource Prop
-
-`children` is the resource. It can be either a `ReactNode`, a `Usable` (which is a promise or a React Context), or a function returning a promise. When used with `onSuccess`, it can be a `Usable` or a function returning a promise. When used without `onSuccess`, it can be a `ReactNode`, a `Usable` that resolves to a `ReactNode`, or a function returning a promise that resolves to a `ReactNode`.
-
-## The `resourceId` Prop
-
-As has been stated, `resourceId` turns `EnhancedSuspense` into a RCC, and it's necessary for `cache` to take effect (it's the cache key for storing the value into memory or localStorage or custom storage). `resourceId` it's a string. Apart from serving as a cache key when `cache` is used, it is also useful when the resource, the `children` prop, changes dynamically. When `resourceId` changes, the evaluation of the resource is cancelled and a new evaluation starts. That is, a change in `resourceId` triggers a new evaluation of the resource, cancelling any pending evaluations.
-
-React's `Suspense` evaluates the resource in every render if the resource is not memoized and it is not a state variable, that is, if it changes in every render. In `EnhancedSuspense` you can use `resourceId` prop to memoize the resource, so it is stable between rerenders. Therefore, if you want to reevalute a resource, you must supply a `resourceId` and change it.
-
-```typescript
+```tsx
 "use client";
 
-import Suspense from "react-enhanced-suspense";
-import { useState, useEffect } from "react";
+import Suspense, { cacheAPI } from "react-enhanced-suspense";
 
-export default function Component() {
-  const [resource, setResource] = useState(
-    () =>
-      new Promise<string[]>((resolve, reject) => {
-        setTimeout(() => {
-          if (Math.random() > 0.002) {
-            resolve(["Roger", "Alex"]);
-          } else {
-            reject("Fail on data fetching");
-          }
-        }, 2000);
-      })
-  );
-  const [resourceId, setResourceId] = useState("first");
-  const [isMounted, setIsMounted] = useState(false);
-  useEffect(() => {
-    setIsMounted(true);
-  }, []);
-  useEffect(() => {
-    if (!isMounted) return;
-    setResourceId("second");
-  }, [resource]);
+export default function Profile({ userId }: { userId: string }) {
+  async function handleSave() {
+    await saveProfile(userId);
+    // Refetch all mounted EnhancedSuspense components watching this key:
+    cacheAPI.invalidate(["profile", userId]);
+  }
+
   return (
     <>
-      <button
-        onClick={() =>
-          setResource(
-            new Promise<string[]>((resolve, reject) => {
-              setTimeout(() => {
-                if (Math.random() > 0.002) {
-                  resolve(["Alex", "Roger"]);
-                } else {
-                  reject("Fail on data fetching");
-                }
-              }, 2000);
-            })
-          )
-        }
-      >
-        change resource
-      </button>
+      <button onClick={handleSave}>Save & Refresh</button>
       <Suspense
+        cache
+        cacheTTL={60_000}
+        cacheVersion={1}
+        cachePersist
+        resourceId={["profile", userId]}
         fallback="Loading..."
-        onSuccess={(values) =>
-          values.map((item) => <div key={item}>{item}</div>)
-        }
-        // Reevaluates the resource when pressing the button (no resourceId prop)
       >
-        {resource}
-      </Suspense>
-      <Suspense
-        fallback="Loading..."
-        resourceId="fixed"
-        onSuccess={(values) =>
-          values.map((item) => <div key={item}>{item}</div>)
-        }
-        // DON'T Reevaluate the resource when pressing button (resourceId constant)
-      >
-        {resource}
-      </Suspense>
-      <Suspense
-        fallback="Loading..."
-        resourceId={resourceId}
-        onSuccess={(values) =>
-          values.map((item) => <div key={item}>{item}</div>)
-        }
-        // Reevaluate the resource when pressing button (resourceId changes)
-      >
-        {resource}
+        {({ signal }) => getProfile(userId, { signal })}
       </Suspense>
     </>
   );
 }
 ```
 
-The correct way to implement it would be (a more realistic scenario):
+- **Synchronous cache hits**: Valid cached values render immediately without flashing `fallback`.
+- **In-flight deduplication**: Concurrent mounted components sharing `cache` and the same `resourceId` + `cacheVersion` share a single in-flight request.
+- **Persistent versioning**: `cacheVersion` is persisted inside `CacheEntry`, so incrementing `cacheVersion` in a new deployment invalidates stale `localStorage` entries on reload.
+- **SSR safety**: Default module-level memory caching is disabled when `typeof window === "undefined"` to prevent cross-user data leaks during SSR. Opt in explicitly with `cacheAPI.setServerCacheEnabled(true)` only if appropriate for your environment.
 
-```typescript
-"use client";
+### Progressive Timeout Fallbacks (`timeouts`)
 
+```tsx
 import Suspense from "react-enhanced-suspense";
-import { useState, useEffect } from "react";
 
-export default function Component() {
-  const [prop, setProp] = useState(true);
-  const resource = prop
-    ? new Promise<string[]>((resolve, reject) => {
-        setTimeout(() => {
-          if (Math.random() > 0.002) {
-            resolve(["Roger", "Alex"]);
-          } else {
-            reject("Fail on data fetching");
-          }
-        }, 2000);
-      })
-    : new Promise<string[]>((resolve, reject) => {
-        setTimeout(() => {
-          if (Math.random() > 0.002) {
-            resolve(["Alex", "Roger"]);
-          } else {
-            reject("Fail on data fetching");
-          }
-        }, 2000);
-      });
-  const [resourceId, setResourceId] = useState(`my-promise-${prop}`);
-  useEffect(() => {
-    setResourceId(`my-promise-${prop}`);
-  }, [prop]);
+export default function Report({ reportId }: { reportId: string }) {
   return (
-    <>
-      <button onClick={() => setProp((currentValue) => !currentValue)}>
-        Toggle prop
-      </button>
-      <Suspense
-        fallback="Loading..."
-        // Reevaluates the resource on EVERY RENDER
-      >
-        {resource}
-      </Suspense>
-      <Suspense
-        fallback="Loading..."
-        resourceId="fixed"
-        // DON'T Reevaluate the resource on every render, NEITHER when the button is pressed.
-      >
-        {resource}
-      </Suspense>
-      <Suspense
-        fallback="Loading..."
-        resourceId={resourceId}
-        // DON'T Reevaluate the resource on every render, only WHEN the button is pressed.
-      >
-        {resource}
-      </Suspense>
-    </>
+    <Suspense
+      resourceId={["report", reportId]}
+      fallback="Loading..."
+      timeouts={[3000, 6000, 10000]}
+      timeoutFallbacks={[
+        "Still working...",
+        "Taking longer than usual...",
+        <div style={{ color: "green" }}>Almost there...</div>,
+      ]}
+    >
+      {({ signal }) => generateReport(reportId, { signal })}
+    </Suspense>
   );
 }
 ```
+
+Timers only run while suspended, clear automatically once resolved, reset when `resourceId` changes, and remain stable even with inline array literals.
+
+### Combining All Props
+
+```tsx
+"use client";
+
+import Suspense from "react-enhanced-suspense";
+
+export default function Component({ id }: { id: string }) {
+  return (
+    <Suspense
+      retry
+      retryCount={5}
+      retryDelay={500}
+      retryBackoff="linear"
+      onRetryFallback={(attempt) => <div>{`Retry ${attempt}...`}</div>}
+      cache
+      cacheTTL={10_000}
+      cacheVersion={1}
+      resourceId={["items", id]}
+      onError={(error, retry) => (
+        <div>
+          <span>{error.message}</span>
+          <button onClick={retry}>Retry</button>
+        </div>
+      )}
+      onSuccess={(items) => items.map((item) => <div key={item}>{item}</div>)}
+      fallback="Loading..."
+      timeouts={[1000, 2000, 3000]}
+      timeoutFallbacks={["Three...", "Two...", "One..."]}
+    >
+      {({ signal }) => fetchItems(id, { signal })}
+    </Suspense>
+  );
+}
+```
+
+`onRetryFallback` takes precedence over `timeouts`/`timeoutFallbacks` once retries begin (`attempt > 0`).
+
+## RSC vs RCC Compatibility
+
+`EnhancedSuspense` renders as a **React Server Component (RSC)** when only `fallback`, non-function `children`, and/or `onSuccess` are passed. Passing `timeouts` (non-empty), `onError`, `onCatch`, `resourceId`, `retry`, `cache`, or function `children` delegates to the internal **React Client Component (RCC)** boundary (`"use client"`).
+
+Remember that React does not allow passing non-serializable function props (`onSuccess`, `onError`, `onCatch`, `onRetryFallback`, `shouldRetry`, function `retryBackoff`, or function `children`) from an RSC across a `"use client"` boundary.
+
+| Props | Renders as RCC | Allowed directly inside an RSC |
+| --- | --- | --- |
+| `fallback` + non-function `children` | No | Yes |
+| `onSuccess` + `Usable` `children` (without client props) | No | Yes |
+| `timeouts` (non-empty) | Yes | Yes (if no function props) |
+| `resourceId` / `cache` | Yes | Yes (if no function props) |
+| `children` as function | Yes | No (must be in a `"use client"` file) |
+| `onError` / `onCatch` | Yes | No (must be in a `"use client"` file) |
+| `retry` (with function `children`) | Yes | No (must be in a `"use client"` file) |
+
+Inside a `"use client"` component, all props can be freely combined.
 
 ## The `cacheAPI`
 
-Together with the component `EnhancedSuspense`, a `cacheAPI` is also exported:
-
-```typescript
+```ts
 const cacheAPI: Readonly<{
   setCacheSizeLimit(bytes: number | null, entries?: number | null): void;
+  setServerCacheEnabled(enabled: boolean): void;
   setCustomStorage(storage: CustomCacheStorage | null): void;
   cleanupCache(): void;
   startAutomaticCacheCleanup(intervalMs?: number): void;
   stopAutomaticCacheCleanup(): void;
-  getCacheStatus(): {
-    isCustomStorage: boolean;
-    entryCount: number | undefined;
-    persistentCount: number | undefined;
-    expirationCount: number | undefined;
-    isCleanupActive: boolean;
-  };
+  getCacheStatus(): CacheStatus;
   clearCache(options?: { clearLocalStorage?: boolean }): void;
+  delete(resourceId: ResourceId): void;
+  invalidate(resourceId?: ResourceId): void;
 }>;
 ```
 
-`cleanupCache()` removes from cache all expired entries. `clearCache()` clears all the cache. `setCustomStorage` sets a custom storage for the cache, where:
+- `invalidate(resourceId?)`: Deletes the cached entry (or all entries if omitted) and triggers mounted `EnhancedSuspense` components watching that `resourceId` to refetch (works even when `cache` is `false`).
+- `delete(resourceId)`: Removes a single entry from cache without forcing mounted components to refetch immediately.
+- `clearCache({ clearLocalStorage = true } = {})`: Clears all memory cache entries and (by default) all prefixed `localStorage` entries.
+- `setCacheSizeLimit(bytes, entries?)`: Sets O(1) LRU in-memory limits and immediately evicts excess entries (in-memory eviction preserves `localStorage` entries).
+- `setServerCacheEnabled(enabled)`: Controls whether default in-memory caching runs in non-browser SSR environments (`false` by default).
+- `setCustomStorage(storage)`: Registers a custom `CustomCacheStorage` implementation or reverts to default (`null`).
 
-```typescript
-type CustomCacheStorage = {
-  get(key: string): CacheEntry | null;
-  set(key: string, value: any, ttl?: number, persist?: boolean): void;
-  delete(key: string): void;
-  cleanup?(): void;
-  clear?(): void;
-  status?():
-    | {
-        entryCount?: number;
-        persistentCount?: number;
-        expirationCount?: number;
-      }
-    | undefined;
-};
-```
-
-and:
-
-```typescript
-type CacheEntry = {
-  value: any;
-  expiry?: number | undefined;
-};
-```
-
-These two types, `CustomCacheStorage` and `CacheEntry` are also exported by the package.
+Exported TypeScript types: `EnhancedSuspenseProps`, `ResourceId`, `ResourceContext`, `ResourceFactory`, `BackoffStrategy`, `ShouldRetryFn`, `OnErrorFallback`, `CustomCacheStorage`, `CacheEntry`, `CacheStatus`.
 
 ## Props Reference
 
-All props are optional. All props can be used together in a **RCC**.
+| Prop | Type | Default | Description |
+| --- | --- | --- | --- |
+| `children` | `ReactNode \| Usable<T> \| ((ctx: ResourceContext) => Promise<T>)` | `undefined` | Resource factory, Promise, React Context, or standard `ReactNode`. Required when `onSuccess` is provided. |
+| `fallback` | `ReactNode` | `undefined` | Initial loading fallback UI. |
+| `resourceId` | `string \| readonly unknown[]` | `undefined` | Identifies the resource. Stabilizes factories across re-renders, refetches on change, and acts as cache/invalidation key. |
+| `onSuccess` | `(data: T) => ReactNode` | `undefined` | Renders resolved value of a Promise, factory, or Context. |
+| `onError` | `(error: Error, retry: () => void) => ReactNode` | `undefined` | Renders error UI inside an `ErrorBoundary` with a `retry()` callback. |
+| `onCatch` | `(error: Error, errorInfo: ErrorInfo) => void` | `undefined` | Optional `componentDidCatch` hook for error logging. |
+| `retry` | `boolean` | `false` | Enables automatic retries for failed resources. |
+| `retryCount` | `number` | `1` | Maximum number of retry attempts after the initial try. |
+| `retryDelay` | `number` | `0` | Base delay in milliseconds between retries. |
+| `retryBackoff` | `"linear" \| "exponential" \| ((attempt: number, delay: number) => number)` | `undefined` | Backoff strategy between retries. |
+| `shouldRetry` | `(error: unknown, attempt: number) => boolean` | `undefined` | Predicate to skip remaining retries for non-retryable errors. |
+| `onRetryFallback` | `(attempt: number) => ReactNode` | `undefined` | Fallback UI rendered during retry attempts (`attempt >= 1`). |
+| `cache` | `boolean` | `false` | Enables caching and in-flight deduplication (requires `resourceId`). |
+| `cacheTTL` | `number` | `undefined` | Time-to-live in milliseconds for cached entries. |
+| `cacheVersion` | `number` | `undefined` | Numeric version stored with the cache entry; changing it invalidates memory and persisted `localStorage` entries. |
+| `cachePersist` | `boolean` | `false` | Persists cached entries to `localStorage`. |
+| `timeouts` | `number[]` | `undefined` | Thresholds in ms to advance through `timeoutFallbacks`. |
+| `timeoutFallbacks` | `ReactNode[]` | `undefined` | Progressive fallback UIs corresponding to `timeouts`. |
 
-| Prop               | Description                                                                                                                                                                                                                             | Example                                                                                                                                                                                | EnhancedSuspense is a RCC                        | Allowed in a RSC                                      |
-| ------------------ | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | -------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------------ | ----------------------------------------------------- |
-| `onSuccess`        | A **function** that takes the resolved value of a resource (promise or React Context) and returns a `ReactNode`. When used, `children` must be a `Usable` (promise or React Context) or a function returning a promise.                 | `<Suspense onSuccess={(values) => values.map(item => <div key={item}>{item}</div>)}>{new Promise<string[]>(resolve => setTimeout(() => resolve(["Roger", "Alex"]), 1000))}</Suspense>` | ❌                                               | ✅                                                    |
-| `onError`          | A **function** that takes an `Error` and returns a `ReactNode`                                                                                                                                                                          | `<Suspense onError={(error) => <div>{error.message}</div>} />`                                                                                                                         | ✅                                               | ❌                                                    |
-| `children`         | A **function** that returns a promise, a `ReactNode`, or a `Usable` (promise or React Context). Specifies the **resource** or content that suspenses                                                                                    | `<Suspense>{new Promise<string>(r => setTimeout(() => r("Done"), 1000))}</Suspense>`                                                                                                   | ✅ when is a function ❌ rest of cases           | ❌ when is a function ✅ rest of cases                |
-| `fallback`         | A `ReactNode`                                                                                                                                                                                                                           | `<Suspense fallback="Loading..." />`                                                                                                                                                   | ❌                                               | ✅                                                    |
-| `retry`            | A `boolean` that indicates whether to retry failing promises or not (default `false`). When used, the resource should be a function returning a promise.                                                                                | `<Suspense retry>{() => new Promise((resolve, reject) => setTimeout(() => {if(Math.random() > 0.6){resolve(["Roger", "Alex"])}else{reject("Failed")}}, 1000))}</Suspense>`             | ✅                                               | ❌ because of used with `children` as a function      |
-| `retryCount`       | The `number` of retries to try when using `retry` (defaults to `1`). Only applies when `retry` is used                                                                                                                                  | `<Suspense retry retryCount={15}>{...}</Suspense>`                                                                                                                                     | ✅ because of used with `retry`                  | ❌ because of used with `children` as a function      |
-| `retryDelay`       | The `number` of ms to apply (wait) between each retry (defaults to `0`). Only applies when `retry` is used                                                                                                                              | `<Suspense retry retryDelay={1000}>{...}</Suspense>`                                                                                                                                   | ✅ because of used with `retry`                  | ❌ because of used with `children` as a function      |
-| `retryBackoff`     | Specifies the backoff strategy to apply for retries (defaults `undefined`). Can be `"linear"`, `"exponential"`, or a function with signature `(attemptIndex: number, retryDelay: number) => number`. Only applies when `retry` is used. | `<Suspense retry retryBackoff="linear">{...}</Suspense>`                                                                                                                               | ✅ because of used with `retry`                  | ❌ because of used with `children` as a function      |
-| `onRetryFallback`  | A **function** (with signature `(retryAttempt: number) => ReactNode`) that specifies the fallback UI to be shown on each retry attempt. Only applies when `retry` is used.                                                              | `<Suspense retry onRetryFallback={(retryAttempt) => <div>Retrying {retryAttempt}...</div>}>{...}</Suspense>`                                                                           | ✅ because of used with `retry`                  | ❌ because of used with `children` as a function      |
-| `resourceId`       | A `string` that identifies the resource being used. When used with `cache` serves as the cache key. Stabilizes the resource between rerenders.                                                                                          | `<Suspense resourceId="my-promise">{new Promise<string>(r => setTimeout(() => r("Done"), 1000))}</Suspense>`                                                                           | ✅                                               | ✅ if no props as function (e.g. ❌ with `onSuccess`) |
-| `cache`            | A `boolean` that indicates whether to use the cache functionality or not. In order to work needs to be accompanied by `resourceId`, that serves as the cache key.                                                                       | `<Suspense cache cachePersist resourceId="my-promise">{new Promise<string>(r => setTimeout(() => r("Done"), 1000))}</Suspense>`                                                        | ✅                                               | ✅ if no props as function (e.g. ❌ with `onSuccess`) |
-| `cacheTTL`         | A `number` that sets an expiration time in milliseconds for the cached value. Only applies when `cache` and `resourceId` are used.                                                                                                      | `<Suspense cache cachePersist cacheTTL={60000} resourceId="my-promise">{...}</Suspense>`                                                                                               | ✅ because of used with `cache` and `resourceId` | ✅ if no props as function (e.g. ❌ with `onSuccess`) |
-| `cacheVersion`     | A `number`. Invalidates previous cached value when it's increased or decreased (changed). Only applies when `cache` and `resourceId` are used.                                                                                          | `<Suspense cache cachePersist cacheTTL={60000} cacheVersion={cacheVersionKey} resourceId="my-promise">{...}</Suspense>`                                                                | ✅ because of used with `cache` and `resourceId` | ✅ if no props as function (e.g. ❌ with `onSuccess`) |
-| `cachePersist`     | A `boolean` (defaults to `false`) that indicates whether to persist the cached value into `localStorage` (or custom storage) or not. Only applies when `cache` and `resourceId` are used.                                               | `<Suspense cache cachePersist cacheTTL={60000} cacheVersion={cacheVersionKey} resourceId="my-promise">{...}</Suspense>`                                                                | ✅ because of used with `cache` and `resourceId` | ✅ if no props as function (e.g. ❌ with `onSuccess`) |
-| `timeouts`         | A `number[]`. Timeouts in milliseconds to update fallback UI shown (`onRetryFallback` takes precedence). Only makes sense if `timeoutFallbacks` is used.                                                                                | `<Suspense timeouts={[1000, 2000]} timeoutFallbacks={["Two...", "One..."]} fallback="Loading...">{new Promise<string>(r => setTimeout(() => r("Go!"), 3000))}</Suspense>`              | ✅                                               | ✅ if no props as function (e.g. ❌ with `onSuccess`) |
-| `timeoutFallbacks` | A `ReactNode[]`. Fallback UIs to show after each timeout specified in `timeouts`. Only makes sense if `timeouts` is not an empty array.                                                                                                 | `<Suspense timeouts={[1000, 2000]} timeoutFallbacks={["Two...", "One..."]} fallback="Loading...">{new Promise<string>(r => setTimeout(() => r("Go!"), 3000))}</Suspense>`              | ✅ Because used with `timeouts`                  | ✅ if no props as function (e.g. ❌ with `onSuccess`) |
+## Migrating from v5 to v6
+
+- **SSR cache disabled by default**: Default in-memory caching is now disabled when `typeof window === "undefined"` to prevent cross-request leaks. Call `cacheAPI.setServerCacheEnabled(true)` if you explicitly need server-side in-memory caching.
+- **Persisted `cacheVersion`**: `cacheVersion` is now stored inside `CacheEntry` and validated on `localStorage` hydration. Entries persisted by v5 without a `version` field will automatically be treated as stale if you pass a numeric `cacheVersion`.
+- **Non-frozen `ReactNode` / dynamic `Promise` children**: Passing `onError` or `timeouts` without `resourceId`/`cache`/`retry` no longer freezes `children` to its mount-time snapshot.
+- **Strict `children` type with `onSuccess`**: `children` is now required by TypeScript when `onSuccess` is provided.
+- **`clearCache({})` default**: Passing an empty options object now properly defaults `clearLocalStorage` to `true` and removes all prefixed `localStorage` entries.
+- **In-memory LRU eviction**: Evicting from RAM due to `setCacheSizeLimit` no longer deletes persisted `localStorage` entries.
+- **Package `exports`**: Dual ESM/CJS outputs now live under `dist/esm` and `dist/cjs` with dedicated ESM and CJS `.d.ts` type definitions.
 
 ## Requirements
 
-- React 19.
+- React `>= 19.0.0`
 
 ## License
 
