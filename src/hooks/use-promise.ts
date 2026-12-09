@@ -314,7 +314,9 @@ export function usePromise<T>(options: UsePromiseOptions<T>): UsePromiseResult<T
     cacheVersion ?? ""
   }::i${invalidationEpoch}::m${manualRetryEpoch}`;
 
-  const recordRef = useRef<RequestRecord<T> | null>(null);
+  // Keep records indexed by requestKey so React 19 startTransition updates
+  // never overwrite a committed record if an urgent render interrupts them.
+  const recordsByKeyRef = useRef<Map<string, RequestRecord<T>>>(new Map());
   const cachedPromiseRef = useRef<{
     cacheKey: string;
     version: number | undefined;
@@ -361,10 +363,6 @@ export function usePromise<T>(options: UsePromiseOptions<T>): UsePromiseResult<T
   useEffect(() => {
     if (!enabled) return;
     return subscribeToInvalidation(validResourceId, () => {
-      if (recordRef.current && recordRef.current.status === "pending") {
-        recordRef.current.abortController.abort();
-      }
-      recordRef.current = null;
       cachedPromiseRef.current = null;
       setInvalidationEpoch((n) => n + 1);
     });
@@ -383,10 +381,6 @@ export function usePromise<T>(options: UsePromiseOptions<T>): UsePromiseResult<T
         sharedInFlight.delete(sharedKey);
       }
     }
-    if (recordRef.current && recordRef.current.status === "pending") {
-      recordRef.current.abortController.abort();
-    }
-    recordRef.current = null;
     cachedPromiseRef.current = null;
     setManualRetryEpoch((n) => n + 1);
   }, [cacheKey, sharedKey]);
@@ -404,13 +398,13 @@ export function usePromise<T>(options: UsePromiseOptions<T>): UsePromiseResult<T
       hasSyncValue = true;
       syncValue = cachedEntry.value as T;
 
+      const existingForKey = recordsByKeyRef.current.get(requestKey);
       if (
-        recordRef.current &&
-        recordRef.current.requestKey === requestKey &&
-        recordRef.current.status === "fulfilled" &&
-        Object.is(recordRef.current.value, syncValue)
+        existingForKey &&
+        existingForKey.status === "fulfilled" &&
+        Object.is(existingForKey.value, syncValue)
       ) {
-        resolvedPromise = recordRef.current.promise;
+        resolvedPromise = existingForKey.promise;
       } else if (
         cachedPromiseRef.current &&
         cachedPromiseRef.current.cacheKey === cacheKey &&
@@ -430,10 +424,9 @@ export function usePromise<T>(options: UsePromiseOptions<T>): UsePromiseResult<T
       }
     } else {
       // Cache miss (or cache disabled): check existing local or shared in-flight record
-      const current = recordRef.current;
+      const current = recordsByKeyRef.current.get(requestKey) ?? null;
       const canReuseCurrent =
         current !== null &&
-        current.requestKey === requestKey &&
         // Only treat a fulfilled record as expired/cleared if it was actually written to cache
         !(cacheKey && current.status === "fulfilled" && current.wasCached);
 
@@ -441,7 +434,7 @@ export function usePromise<T>(options: UsePromiseOptions<T>): UsePromiseResult<T
         activeRecord = current;
       } else if (sharedKey && sharedInFlight.has(sharedKey)) {
         activeRecord = sharedInFlight.get(sharedKey) as RequestRecord<T>;
-        recordRef.current = activeRecord;
+        recordsByKeyRef.current.set(requestKey, activeRecord);
       } else {
         activeRecord = createRequestRecord<T>({
           requestKey,
@@ -457,7 +450,7 @@ export function usePromise<T>(options: UsePromiseOptions<T>): UsePromiseResult<T
           cacheVersion,
           cachePersist,
         });
-        recordRef.current = activeRecord;
+        recordsByKeyRef.current.set(requestKey, activeRecord);
       }
 
       resolvedPromise = activeRecord.promise;
@@ -470,6 +463,13 @@ export function usePromise<T>(options: UsePromiseOptions<T>): UsePromiseResult<T
 
     const record = activeRecord;
     record.refCount += 1;
+
+    // Prune superseded requestKey entries once this record commits
+    for (const key of Array.from(recordsByKeyRef.current.keys())) {
+      if (key !== record.requestKey) {
+        recordsByKeyRef.current.delete(key);
+      }
+    }
 
     const onAttempt = (nextAttempt: number) => {
       setAttemptState({ record, attempt: nextAttempt });

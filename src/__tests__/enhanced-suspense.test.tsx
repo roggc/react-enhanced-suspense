@@ -1,6 +1,13 @@
-import { createContext, StrictMode, useState } from "react";
+import {
+  createContext,
+  startTransition,
+  StrictMode,
+  useEffect,
+  useRef,
+  useState,
+} from "react";
 import { act, fireEvent, render, screen } from "@testing-library/react";
-import Suspense, { cacheAPI } from "../index.js";
+import Suspense, { cacheAPI, type ResourceId } from "../index.js";
 
 describe("EnhancedSuspense", () => {
   beforeEach(() => {
@@ -152,6 +159,98 @@ describe("EnhancedSuspense", () => {
       });
       expect(screen.getByText("Data v2")).toBeInTheDocument();
       expect(serverFunc).toHaveBeenCalledTimes(2);
+    });
+
+    test("supports server-driven invalidation (The Dinou Pattern) with startTransition and StrictMode", async () => {
+      const dbTodos = ["Buy milk"];
+      const getTodos = jest.fn(
+        () =>
+          new Promise<string[]>((resolve) => {
+            const snapshot = [...dbTodos];
+            setTimeout(() => resolve(snapshot), 150);
+          })
+      );
+
+      const Invalidate = ({ resourceId }: { resourceId: ResourceId }) => {
+        const ranRef = useRef(false);
+        useEffect(() => {
+          if (ranRef.current) return;
+          ranRef.current = true;
+          startTransition(() => {
+            cacheAPI.invalidate(resourceId);
+          });
+        }, [resourceId]);
+        return null;
+      };
+
+      const App = () => {
+        const [mutationResult, setMutationResult] =
+          useState<React.ReactNode>(null);
+        const [mutationCount, setMutationCount] = useState(0);
+
+        const handleMutate = () => {
+          const next = mutationCount + 1;
+          setMutationCount(next);
+          dbTodos.push(`Todo ${next}`);
+          // Simulate server function returning a Client Component with a unique key
+          setMutationResult(<Invalidate key={next} resourceId="todos" />);
+        };
+
+        return (
+          <StrictMode>
+            <button onClick={handleMutate}>Add Todo</button>
+            {mutationResult}
+            <Suspense
+              resourceId="todos"
+              fallback="Loading todos..."
+              onSuccess={(items) => (
+                <ul>
+                  {items.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              )}
+            >
+              {() => getTodos()}
+            </Suspense>
+          </StrictMode>
+        );
+      };
+
+      await act(async () => {
+        render(<App />);
+      });
+      expect(screen.getByText("Loading todos...")).toBeInTheDocument();
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(150);
+      });
+      expect(screen.getByText("Buy milk")).toBeInTheDocument();
+      expect(getTodos).toHaveBeenCalledTimes(1);
+
+      // First mutation -> startTransition keeps "Buy milk" visible while refetching!
+      await act(async () => {
+        fireEvent.click(screen.getByText("Add Todo"));
+      });
+      expect(screen.queryByText("Loading todos...")).not.toBeInTheDocument();
+      expect(screen.getByText("Buy milk")).toBeInTheDocument();
+      expect(getTodos).toHaveBeenCalledTimes(2);
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(150);
+      });
+      expect(screen.getByText("Buy milk")).toBeInTheDocument();
+      expect(screen.getByText("Todo 1")).toBeInTheDocument();
+
+      // Second mutation (new key) -> triggers another single refetch even in StrictMode
+      await act(async () => {
+        fireEvent.click(screen.getByText("Add Todo"));
+      });
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(150);
+      });
+      expect(screen.getByText("Todo 2")).toBeInTheDocument();
+      expect(getTodos).toHaveBeenCalledTimes(3);
     });
   });
 
