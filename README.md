@@ -183,7 +183,35 @@ export async function addTodo(title: string) {
 }
 ```
 
-3. **Fetch declaratively anywhere in the tree with `EnhancedSuspense`:**
+3. **Call the mutation Server Function from any Client Component and render its returned UI:**
+
+```tsx
+"use client";
+
+import { useActionState, type ReactNode } from "react";
+import { addTodo } from "@/server-functions/todos";
+
+export function AddTodoForm() {
+  const [result, formAction, isPending] = useActionState(
+    async (_prev: ReactNode, formData: FormData) =>
+      addTodo(String(formData.get("title") ?? "")),
+    null
+  );
+
+  return (
+    <form action={formAction}>
+      <input name="title" placeholder="New todo..." required />
+      <button type="submit" disabled={isPending}>
+        {isPending ? "Saving..." : "Add Todo"}
+      </button>
+      {/* Renders the <Invalidate /> returned by the Server Function */}
+      {result}
+    </form>
+  );
+}
+```
+
+4. **Fetch declaratively anywhere in the tree with `EnhancedSuspense`:**
 
 ```tsx
 "use client";
