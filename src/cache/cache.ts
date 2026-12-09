@@ -1,48 +1,26 @@
-export type CacheEntry = {
-  value: any;
+import type { ResourceId } from "../types/types.js";
+import { serializeResourceId } from "../utils/serialize-resource-id.js";
+
+export type CacheEntry<T = any> = {
+  value: T;
   expiry?: number | undefined;
+  version?: number | undefined;
 };
+
 /**
  * Interface for custom storage implementations to be used with the caching system.
  * Implement this interface to define how cache entries are stored, retrieved, and managed
  * when using `setCustomStorage`. All methods are required unless marked as optional.
- *
- * @method get - Retrieves a value from the custom storage by its key.
- * @param get.key - The unique string identifier for the cached entry.
- * @returns get - The cached value if found and not expired, or `undefined` if not found or expired.
- *                The system does not enforce expiration here; use `ttl` in `set` for that purpose.
- *
- * @method set - Stores a value in the custom storage with an optional time-to-live (TTL) and persistence flag.
- * @param set.key - The unique string identifier for the cached entry.
- * @param set.value - The value to store (can be any type).
- * @param set.ttl - Optional time-to-live in milliseconds. If provided, the entry should expire
- *                  after this duration unless refreshed. The system tracks this via `expirationMap`
- *                  if `cleanup` is not implemented.
- * @param set.persist - Optional flag indicating if the entry should be persisted (e.g., to disk or
- *                      a database) rather than kept only in memory. Defaults to `false`.
- *
- * @method delete - Deletes a specific entry from the custom storage.
- * @param delete.key - The unique string identifier of the entry to remove.
- *
- * @method cleanup - Optional method to perform periodic cleanup of expired entries.
- *                   If implemented, this is called by `startCacheCleanup` at the specified interval.
- *                   Use this to remove entries whose TTL has expired, based on your storage's logic.
- *                   If not provided, the system uses an internal `expirationMap` to track and delete expired entries.
- *
- * @method clear - Optional method to reset the entire custom storage.
- *                 If implemented, this is called by `resetCache` to clear all entries.
- *                 Use this to wipe the storage completely (e.g., clear a database or memory store).
- *                 If not provided, `resetCache` will log a warning and do nothing for custom storage.
- *
- * @method status - Optional method to return the current status of the custom storage.
- *                  If implemented, this is called by `getCacheStatus` to provide details about the cache.
- *                  Should return an object with optional properties: `entryCount` (total entries),
- *                  `persistentCount` (persistent entries), and `expirationCount` (entries with TTL),
- *                  or `undefined` if not available.
  */
 export type CustomCacheStorage = {
   get(key: string): CacheEntry | null;
-  set(key: string, value: any, ttl?: number, persist?: boolean): void;
+  set(
+    key: string,
+    value: any,
+    ttl?: number,
+    persist?: boolean,
+    version?: number
+  ): void;
   delete(key: string): void;
   cleanup?(): void;
   clear?(): void;
@@ -55,344 +33,87 @@ export type CustomCacheStorage = {
     | undefined;
 };
 
-type CustomStorage = CustomCacheStorage | null;
-const SUCCESS = 1;
-const DEFAULT_CLEANUP_INTERVAL_MS = 60000;
-const CACHE_KEY_PREFIX = "enhanced_suspense_cache_";
-const customStorageExpirationMap = new Map<string, number>();
-const memoryExpirationMap = new Map<string, number>();
-const memoryCache = new Map<string, CacheEntry>();
-const accessOrder = new Map<string, number>();
-const isLocalStorageAvailable =
-  typeof window !== "undefined" && typeof localStorage !== "undefined";
-const cache = {
-  cleanupInterval: null as NodeJS.Timeout | null,
-  MAX_CACHE_ENTRIES: null as number | null,
-  MAX_CACHE_BYTES: null as number | null,
-  currentCacheBytes: 0,
-  customStorage: null as CustomStorage,
-  getPersistentAndExpirationCount() {
-    let persistentCount = 0;
-    let expirationCount = 0;
-    const now = Date.now();
-    if (isLocalStorageAvailable) {
-      for (const localStorageKey of Object.keys(localStorage)) {
-        if (!localStorageKey.startsWith(CACHE_KEY_PREFIX)) continue;
-        const cacheKey = localStorageKey.slice(CACHE_KEY_PREFIX.length);
-        const cacheEntry = operateOnLocalStorage(cacheKey, "getParsed");
-        if (
-          isValidCacheEntry(cacheEntry) &&
-          (!cacheEntry.expiry || now <= cacheEntry.expiry)
-        ) {
-          persistentCount++;
-          if (cacheEntry.expiry !== undefined) expirationCount++;
-        }
-      }
-    }
-    for (const [cacheKey, cacheEntry] of memoryCache) {
-      if (
-        operateOnLocalStorage(cacheKey, "get") === undefined &&
-        cacheEntry.expiry !== undefined &&
-        now <= cacheEntry.expiry
-      ) {
-        expirationCount++;
-      }
-    }
-    return { persistentCount, expirationCount };
-  },
-  setMemoryStorage(
-    cacheKey: string,
-    cacheEntry: CacheEntry,
-    cacheEntrySize: number,
-    ttl?: number,
-    persist: boolean = false
-  ) {
-    if (!isValidCacheKey(cacheKey)) return;
-    memoryCache.set(cacheKey, cacheEntry);
-    accessOrder.set(cacheKey, Date.now());
-    this.currentCacheBytes += cacheEntrySize;
-    if (isValidTTL(ttl)) {
-      memoryExpirationMap.set(cacheKey, Date.now() + ttl!);
-    }
-    persist && operateOnLocalStorage(cacheKey, "setStringified", cacheEntry);
-    if (this.MAX_CACHE_ENTRIES !== null) {
-      while (memoryCache.size > this.MAX_CACHE_ENTRIES) {
-        const oldestCacheKey = this.getOldestCacheKey();
-        if (!oldestCacheKey) break;
-        const oldCacheEntry = memoryCache.get(oldestCacheKey);
-        this.currentCacheBytes -= oldCacheEntry
-          ? estimateCacheEntrySize(oldCacheEntry, oldestCacheKey)
-          : 0;
-        memoryCache.delete(oldestCacheKey);
-        accessOrder.delete(oldestCacheKey);
-        operateOnLocalStorage(oldestCacheKey, "remove");
-        memoryExpirationMap.delete(oldestCacheKey);
-      }
-    }
-  },
-  setCustomStorage(
-    cacheKey: string,
-    value: any,
-    ttl?: number,
-    persist: boolean = false
-  ) {
-    if (!this.customStorage) return;
-    try {
-      this.customStorage.set(cacheKey, value, ttl, persist);
-      if (isValidTTL(ttl) && !this.customStorage.cleanup) {
-        customStorageExpirationMap.set(cacheKey, Date.now() + ttl!);
-      }
-    } catch (error) {
-      console.warn(`Custom storage set failed for key "${cacheKey}": ${error}`);
-    }
-  },
-  getOldestCacheKey() {
-    if (accessOrder.size === 0) return undefined;
-    const oldest = [...accessOrder.entries()].reduce(
-      (min, [k, t]) => (t < min[1] ? [k, t] : min),
-      ["", Infinity]
-    )[0];
-    return oldest || undefined;
-  },
-  deleteFromCustomStorage(cacheKey: string) {
-    if (!this.customStorage) return;
-    try {
-      this.customStorage.delete(cacheKey);
-      customStorageExpirationMap.delete(cacheKey);
-    } catch (error) {
-      console.warn(
-        `Custom storage delete failed for key "${cacheKey}": ${error}`
-      );
-    }
-  },
-  cleanupFromCustomStorage() {
-    if (!this.customStorage) return;
-    if (this.customStorage.cleanup) {
-      try {
-        this.customStorage.cleanup();
-      } catch (error) {
-        console.warn(`Custom storage cleanup failed: ${error}`);
-      }
-    } else {
-      const now = Date.now();
-      for (const [cacheKey, expiry] of customStorageExpirationMap) {
-        if (now > expiry) {
-          this.deleteFromCustomStorage(cacheKey);
-        }
-      }
-    }
-  },
-  cleanupFromMemoryStorage() {
-    const now = Date.now();
-    if (isLocalStorageAvailable) {
-      for (const [cacheKey, expiry] of memoryExpirationMap) {
-        if (now > expiry) {
-          const cacheEntry = memoryCache.get(cacheKey);
-          this.currentCacheBytes -= cacheEntry
-            ? estimateCacheEntrySize(cacheEntry, cacheKey)
-            : 0;
-          memoryCache.delete(cacheKey);
-          accessOrder.delete(cacheKey);
-          operateOnLocalStorage(cacheKey, "remove");
-          memoryExpirationMap.delete(cacheKey);
-        }
-      }
-      for (const localStorageKey of Object.keys(localStorage)) {
-        if (!localStorageKey.startsWith(CACHE_KEY_PREFIX)) continue;
-        const cacheKey = localStorageKey.slice(CACHE_KEY_PREFIX.length);
-        const cacheEntry = operateOnLocalStorage(cacheKey, "getParsed");
-        if (cacheEntry === undefined) {
-          console.warn(
-            `Removed corrupt localStorage entry for key "${cacheKey}"`
-          );
-          operateOnLocalStorage(cacheKey, "remove");
-          continue;
-        }
-        if (
-          isValidCacheEntry(cacheEntry) &&
-          cacheEntry.expiry &&
-          now > cacheEntry.expiry
-        ) {
-          operateOnLocalStorage(cacheKey, "remove");
-          memoryExpirationMap.delete(cacheKey);
-        }
-      }
-    } else {
-      for (const [cacheKey, expiry] of memoryExpirationMap) {
-        if (now > expiry) {
-          const cacheEntry = memoryCache.get(cacheKey);
-          this.currentCacheBytes -= cacheEntry
-            ? estimateCacheEntrySize(cacheEntry, cacheKey)
-            : 0;
-          memoryCache.delete(cacheKey);
-          accessOrder.delete(cacheKey);
-          memoryExpirationMap.delete(cacheKey);
-        }
-      }
-    }
-  },
-  freeMemory(cacheKey: string, cacheEntrySize: number) {
-    if (this.MAX_CACHE_BYTES !== null) {
-      const existingCacheEntry = memoryCache.get(cacheKey);
-      if (existingCacheEntry) {
-        this.currentCacheBytes -= estimateCacheEntrySize(
-          existingCacheEntry,
-          cacheKey
-        );
-      }
-      while (
-        this.currentCacheBytes + cacheEntrySize > this.MAX_CACHE_BYTES &&
-        memoryCache.size > 0
-      ) {
-        const oldestCacheKey = this.getOldestCacheKey();
-        if (!oldestCacheKey) break;
-        const oldCacheEntry = memoryCache.get(oldestCacheKey);
-        this.currentCacheBytes -= oldCacheEntry
-          ? estimateCacheEntrySize(oldCacheEntry, oldestCacheKey)
-          : 0;
-        memoryCache.delete(oldestCacheKey);
-        accessOrder.delete(oldestCacheKey);
-        operateOnLocalStorage(oldestCacheKey, "remove");
-        memoryExpirationMap.delete(oldestCacheKey);
-      }
-    }
-  },
-  clearFromCustomStorage() {
-    if (!this.customStorage) return;
-    if (this.customStorage.clear) {
-      try {
-        this.customStorage.clear();
-        customStorageExpirationMap.clear();
-      } catch (error) {
-        console.warn(`Custom storage clear failed: ${error}`);
-      }
-    } else {
-      console.warn(
-        "Clear custom storage is not supported; implement clear() in your CustomCacheStorage."
-      );
-    }
-  },
-  getFromCustomStorage(cacheKey: string) {
-    if (!this.customStorage) return null;
-    const expiry = customStorageExpirationMap.get(cacheKey);
-    if (expiry && Date.now() > expiry) {
-      try {
-        const value = this.customStorage.get(cacheKey);
-        if (value !== undefined) {
-          this.deleteFromCustomStorage(cacheKey);
-        } else {
-          customStorageExpirationMap.delete(cacheKey);
-        }
-      } catch (getError) {
-        console.warn(
-          `Custom storage get failed for key "${cacheKey}": ${getError}`
-        );
-      } finally {
-        return null;
-      }
-    }
-    try {
-      return this.customStorage.get(cacheKey);
-    } catch (error) {
-      console.warn(`Custom storage get failed for key "${cacheKey}": ${error}`);
-      return null;
-    }
-  },
-  getFromMemoryStorage(cacheKey: string) {
-    const memoryCacheEntry = memoryCache.get(cacheKey);
-    if (memoryCacheEntry !== undefined) {
-      if (memoryCacheEntry.expiry && Date.now() > memoryCacheEntry.expiry) {
-        this.currentCacheBytes -= estimateCacheEntrySize(
-          memoryCacheEntry,
-          cacheKey
-        );
-        memoryCache.delete(cacheKey);
-        accessOrder.delete(cacheKey);
-        memoryExpirationMap.delete(cacheKey);
-        operateOnLocalStorage(cacheKey, "remove");
-        return null;
-      }
-      accessOrder.set(cacheKey, Date.now());
-      return memoryCacheEntry;
-    }
-    const cacheEntry = operateOnLocalStorage(cacheKey, "getParsed");
-    if (isValidCacheEntry(cacheEntry)) {
-      if (cacheEntry.expiry && Date.now() > cacheEntry.expiry) {
-        operateOnLocalStorage(cacheKey, "remove");
-        memoryExpirationMap.delete(cacheKey);
-        return null;
-      }
-      const cacheEntrySize = estimateCacheEntrySize(cacheEntry, cacheKey);
-      this.freeMemory(cacheKey, cacheEntrySize);
-      memoryCache.set(cacheKey, cacheEntry);
-      accessOrder.set(cacheKey, Date.now());
-      this.currentCacheBytes += cacheEntrySize;
-      return cacheEntry;
-    }
-    return null;
-  },
+export type CacheStatus = {
+  isCustomStorage: boolean;
+  entryCount: number | undefined;
+  persistentCount: number | undefined;
+  expirationCount: number | undefined;
+  isCleanupActive: boolean;
+  isServerCacheEnabled: boolean;
 };
 
-export function isNotExpired(expiry?: number) {
+type InternalMemoryEntry = {
+  entry: CacheEntry;
+  size: number;
+};
+
+type InvalidationHook = (serializedKey?: string) => void;
+
+const DEFAULT_CLEANUP_INTERVAL_MS = 60000;
+const CACHE_KEY_PREFIX = "enhanced_suspense_cache_";
+
+const memoryCache = new Map<string, InternalMemoryEntry>();
+const memoryExpirationMap = new Map<string, number>();
+const customStorageExpirationMap = new Map<string, number>();
+const customStorageVersionMap = new Map<string, number | undefined>();
+
+const keyInvalidationListeners = new Map<string, Set<() => void>>();
+const globalInvalidationListeners = new Set<() => void>();
+const internalInvalidationHooks = new Set<InvalidationHook>();
+
+function isBrowser(): boolean {
+  return typeof window !== "undefined";
+}
+
+function getLocalStorage(): Storage | null {
+  try {
+    if (
+      typeof window !== "undefined" &&
+      typeof window.localStorage !== "undefined"
+    ) {
+      return window.localStorage;
+    }
+  } catch {
+    // Restricted storage context (e.g. sandboxed iframe / private mode)
+  }
+  return null;
+}
+
+const cacheState = {
+  cleanupInterval: null as ReturnType<typeof setInterval> | null,
+  MAX_CACHE_BYTES: null as number | null,
+  MAX_CACHE_ENTRIES: null as number | null,
+  currentCacheBytes: 0,
+  customStorage: null as CustomCacheStorage | null,
+  serverCacheEnabled: false,
+};
+
+function canUseDefaultMemoryCache(): boolean {
+  return isBrowser() || cacheState.serverCacheEnabled;
+}
+
+export function isNotExpired(expiry?: number): boolean {
   return expiry === undefined || Date.now() <= expiry;
 }
 
-function isValidCacheKey(cacheKey: string) {
-  return cacheKey && cacheKey.trim() !== "";
-}
-
-/**
- * Validates if an entry is a valid cache entry with a value and optional expiry.
- * @param cacheEntry - The entry to validate.
- * @returns True if the entry is valid, false otherwise.
- */
-function isValidCacheEntry(cacheEntry: any): cacheEntry is CacheEntry {
-  return (
-    cacheEntry !== null &&
-    typeof cacheEntry === "object" &&
-    "value" in cacheEntry &&
-    (cacheEntry.expiry === undefined || typeof cacheEntry.expiry === "number")
-  );
-}
-
-function operateOnLocalStorage(
-  cacheKey: string,
-  operation: "get" | "remove" | "getParsed" | "setStringified",
-  value?: any
-): string | CacheEntry | undefined | 1 {
-  if (!isValidCacheKey(cacheKey) || !isLocalStorageAvailable) return undefined;
-  const prefixedKey = `${CACHE_KEY_PREFIX}${cacheKey}`;
-  try {
-    switch (operation) {
-      case "get":
-        return localStorage.getItem(prefixedKey) ?? undefined;
-      case "remove":
-        localStorage.removeItem(prefixedKey);
-        return SUCCESS;
-      case "setStringified":
-        localStorage.setItem(prefixedKey, JSON.stringify(value));
-        return SUCCESS;
-      case "getParsed":
-        const stored = localStorage.getItem(prefixedKey);
-        return stored !== null ? JSON.parse(stored) : undefined;
-    }
-  } catch (error) {
-    console.warn(
-      `LocalStorage operation "${operation}" failed for key "${prefixedKey}": ${error}`
-    );
-    return undefined;
-  }
+function isValidCacheKey(cacheKey: string): boolean {
+  return typeof cacheKey === "string" && cacheKey.trim() !== "";
 }
 
 function isValidTTL(ttl: number | undefined): ttl is number {
   return typeof ttl === "number" && Number.isFinite(ttl) && ttl > 0;
 }
 
-/**
- * Estimates the entry size in bytes
- * @param value
- * @returns
- */
+function isValidCacheEntry(cacheEntry: unknown): cacheEntry is CacheEntry {
+  if (cacheEntry === null || typeof cacheEntry !== "object") return false;
+  const candidate = cacheEntry as Record<string, unknown>;
+  return (
+    "value" in candidate &&
+    (candidate.expiry === undefined || typeof candidate.expiry === "number") &&
+    (candidate.version === undefined || typeof candidate.version === "number")
+  );
+}
+
 function estimateCacheEntrySize(
   cacheEntry: CacheEntry,
   cacheKey: string
@@ -407,78 +128,571 @@ function estimateCacheEntrySize(
   try {
     const jsonString = JSON.stringify(cacheEntry);
     return new TextEncoder().encode(jsonString).byteLength;
-  } catch (e) {
+  } catch {
     console.warn(`Failed to estimate size for cache entry "${cacheKey}"`);
     return 0;
   }
 }
 
+function getLocalStorageRaw(cacheKey: string): string | null {
+  const storage = getLocalStorage();
+  if (!storage || !isValidCacheKey(cacheKey)) return null;
+  const prefixedKey = `${CACHE_KEY_PREFIX}${cacheKey}`;
+  try {
+    return storage.getItem(prefixedKey);
+  } catch (error) {
+    console.warn(
+      `LocalStorage operation "get" failed for key "${prefixedKey}": ${error}`
+    );
+    return null;
+  }
+}
+
+function getLocalStorageParsed(cacheKey: string): unknown {
+  const storage = getLocalStorage();
+  if (!storage || !isValidCacheKey(cacheKey)) return undefined;
+  const prefixedKey = `${CACHE_KEY_PREFIX}${cacheKey}`;
+  try {
+    const raw = storage.getItem(prefixedKey);
+    return raw !== null ? JSON.parse(raw) : undefined;
+  } catch (error) {
+    console.warn(
+      `LocalStorage operation "getParsed" failed for key "${prefixedKey}": ${error}`
+    );
+    return undefined;
+  }
+}
+
+function setLocalStorageEntry(cacheKey: string, entry: CacheEntry): boolean {
+  const storage = getLocalStorage();
+  if (!storage || !isValidCacheKey(cacheKey)) return false;
+  const prefixedKey = `${CACHE_KEY_PREFIX}${cacheKey}`;
+  try {
+    storage.setItem(prefixedKey, JSON.stringify(entry));
+    return true;
+  } catch (error) {
+    console.warn(
+      `LocalStorage operation "setStringified" failed for key "${prefixedKey}": ${error}`
+    );
+    return false;
+  }
+}
+
+function removeLocalStorageEntry(cacheKey: string): void {
+  const storage = getLocalStorage();
+  if (!storage || !isValidCacheKey(cacheKey)) return;
+  const prefixedKey = `${CACHE_KEY_PREFIX}${cacheKey}`;
+  try {
+    storage.removeItem(prefixedKey);
+  } catch (error) {
+    console.warn(
+      `LocalStorage operation "remove" failed for key "${prefixedKey}": ${error}`
+    );
+  }
+}
+
+function listPrefixedLocalStorageKeys(storage: Storage): string[] {
+  const keys: string[] = [];
+  try {
+    for (const key of Object.keys(storage)) {
+      if (key.startsWith(CACHE_KEY_PREFIX)) {
+        keys.push(key.slice(CACHE_KEY_PREFIX.length));
+      }
+    }
+  } catch {
+    // Fallback to Storage.length / Storage.key(i)
+    try {
+      for (let i = 0; i < storage.length; i++) {
+        const key = storage.key(i);
+        if (key && key.startsWith(CACHE_KEY_PREFIX)) {
+          keys.push(key.slice(CACHE_KEY_PREFIX.length));
+        }
+      }
+    } catch {
+      // Ignore inaccessible storage
+    }
+  }
+  return keys;
+}
+
+function touchMemoryEntry(cacheKey: string, item: InternalMemoryEntry): void {
+  memoryCache.delete(cacheKey);
+  memoryCache.set(cacheKey, item);
+}
+
+function removeMemoryOnly(cacheKey: string): void {
+  const existing = memoryCache.get(cacheKey);
+  if (existing) {
+    cacheState.currentCacheBytes = Math.max(
+      0,
+      cacheState.currentCacheBytes - existing.size
+    );
+    memoryCache.delete(cacheKey);
+  }
+  memoryExpirationMap.delete(cacheKey);
+}
+
+function evictMemoryForIncoming(incomingSize: number): void {
+  if (cacheState.MAX_CACHE_BYTES !== null) {
+    while (
+      cacheState.currentCacheBytes + incomingSize >
+        cacheState.MAX_CACHE_BYTES &&
+      memoryCache.size > 0
+    ) {
+      const oldestKey = memoryCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      removeMemoryOnly(oldestKey);
+    }
+  }
+}
+
+function evictMemoryForMaxEntries(): void {
+  if (cacheState.MAX_CACHE_ENTRIES !== null) {
+    while (memoryCache.size > cacheState.MAX_CACHE_ENTRIES) {
+      const oldestKey = memoryCache.keys().next().value;
+      if (oldestKey === undefined) break;
+      removeMemoryOnly(oldestKey);
+    }
+  }
+}
+
+function writeMemoryEntry(
+  cacheKey: string,
+  entry: CacheEntry,
+  persist: boolean
+): void {
+  const existing = memoryCache.get(cacheKey);
+  if (existing) {
+    cacheState.currentCacheBytes = Math.max(
+      0,
+      cacheState.currentCacheBytes - existing.size
+    );
+    memoryCache.delete(cacheKey);
+  }
+
+  const size =
+    cacheState.MAX_CACHE_BYTES !== null
+      ? estimateCacheEntrySize(entry, cacheKey)
+      : 0;
+
+  evictMemoryForIncoming(size);
+
+  memoryCache.set(cacheKey, { entry, size });
+  cacheState.currentCacheBytes += size;
+
+  if (entry.expiry !== undefined) {
+    memoryExpirationMap.set(cacheKey, entry.expiry);
+  } else {
+    memoryExpirationMap.delete(cacheKey);
+  }
+
+  if (persist) {
+    setLocalStorageEntry(cacheKey, entry);
+  } else if (getLocalStorageRaw(cacheKey) !== null) {
+    removeLocalStorageEntry(cacheKey);
+  }
+
+  evictMemoryForMaxEntries();
+}
+
+function matchesVersion(
+  entryVersion: number | undefined,
+  expectedVersion: number | undefined
+): boolean {
+  return entryVersion === expectedVersion;
+}
+
+function getFromMemoryStorage(
+  cacheKey: string,
+  expectedVersion?: number
+): CacheEntry | null {
+  if (!canUseDefaultMemoryCache()) return null;
+
+  const memoryItem = memoryCache.get(cacheKey);
+  if (memoryItem !== undefined) {
+    const { entry } = memoryItem;
+    if (
+      !isNotExpired(entry.expiry) ||
+      !matchesVersion(entry.version, expectedVersion)
+    ) {
+      removeMemoryOnly(cacheKey);
+      removeLocalStorageEntry(cacheKey);
+      return null;
+    }
+    touchMemoryEntry(cacheKey, memoryItem);
+    return entry;
+  }
+
+  const persisted = getLocalStorageParsed(cacheKey);
+  if (persisted === undefined) return null;
+
+  if (!isValidCacheEntry(persisted)) {
+    removeLocalStorageEntry(cacheKey);
+    return null;
+  }
+
+  if (
+    !isNotExpired(persisted.expiry) ||
+    !matchesVersion(persisted.version, expectedVersion)
+  ) {
+    removeLocalStorageEntry(cacheKey);
+    memoryExpirationMap.delete(cacheKey);
+    return null;
+  }
+
+  const size =
+    cacheState.MAX_CACHE_BYTES !== null
+      ? estimateCacheEntrySize(persisted, cacheKey)
+      : 0;
+  evictMemoryForIncoming(size);
+  memoryCache.set(cacheKey, { entry: persisted, size });
+  cacheState.currentCacheBytes += size;
+  if (persisted.expiry !== undefined) {
+    memoryExpirationMap.set(cacheKey, persisted.expiry);
+  }
+  evictMemoryForMaxEntries();
+
+  return persisted;
+}
+
+function setCustomStorageEntry(
+  cacheKey: string,
+  value: any,
+  ttl?: number,
+  persist: boolean = false,
+  version?: number
+): void {
+  if (!cacheState.customStorage) return;
+  try {
+    cacheState.customStorage.set(cacheKey, value, ttl, persist, version);
+    if (isValidTTL(ttl) && !cacheState.customStorage.cleanup) {
+      customStorageExpirationMap.set(cacheKey, Date.now() + ttl);
+    } else {
+      customStorageExpirationMap.delete(cacheKey);
+    }
+    if (version !== undefined) {
+      customStorageVersionMap.set(cacheKey, version);
+    } else {
+      customStorageVersionMap.delete(cacheKey);
+    }
+  } catch (error) {
+    console.warn(`Custom storage set failed for key "${cacheKey}": ${error}`);
+  }
+}
+
+function deleteFromCustomStorage(cacheKey: string): void {
+  if (!cacheState.customStorage) return;
+  try {
+    cacheState.customStorage.delete(cacheKey);
+  } catch (error) {
+    console.warn(
+      `Custom storage delete failed for key "${cacheKey}": ${error}`
+    );
+  } finally {
+    customStorageExpirationMap.delete(cacheKey);
+    customStorageVersionMap.delete(cacheKey);
+  }
+}
+
+function getFromCustomStorage(
+  cacheKey: string,
+  expectedVersion?: number
+): CacheEntry | null {
+  if (!cacheState.customStorage) return null;
+
+  const trackedExpiry = customStorageExpirationMap.get(cacheKey);
+  if (trackedExpiry !== undefined && !isNotExpired(trackedExpiry)) {
+    try {
+      const existing = cacheState.customStorage.get(cacheKey);
+      if (existing !== null && existing !== undefined) {
+        deleteFromCustomStorage(cacheKey);
+      } else {
+        customStorageExpirationMap.delete(cacheKey);
+        customStorageVersionMap.delete(cacheKey);
+      }
+    } catch (error) {
+      console.warn(`Custom storage get failed for key "${cacheKey}": ${error}`);
+    }
+    return null;
+  }
+
+  try {
+    const entry = cacheState.customStorage.get(cacheKey);
+    if (entry === null || entry === undefined) return null;
+
+    if (!isNotExpired(entry.expiry)) {
+      deleteFromCustomStorage(cacheKey);
+      return null;
+    }
+
+    const storedVersion =
+      entry.version !== undefined
+        ? entry.version
+        : customStorageVersionMap.get(cacheKey);
+    if (!matchesVersion(storedVersion, expectedVersion)) {
+      deleteFromCustomStorage(cacheKey);
+      return null;
+    }
+
+    return entry;
+  } catch (error) {
+    console.warn(`Custom storage get failed for key "${cacheKey}": ${error}`);
+    return null;
+  }
+}
+
+function cleanupCustomStorage(): void {
+  if (!cacheState.customStorage) return;
+  if (cacheState.customStorage.cleanup) {
+    try {
+      cacheState.customStorage.cleanup();
+    } catch (error) {
+      console.warn(`Custom storage cleanup failed: ${error}`);
+    }
+    return;
+  }
+
+  const now = Date.now();
+  for (const [cacheKey, expiry] of Array.from(customStorageExpirationMap)) {
+    if (now > expiry) {
+      deleteFromCustomStorage(cacheKey);
+    }
+  }
+}
+
+function cleanupMemoryStorage(): void {
+  const now = Date.now();
+
+  for (const [cacheKey, expiry] of Array.from(memoryExpirationMap)) {
+    if (now > expiry) {
+      removeMemoryOnly(cacheKey);
+      removeLocalStorageEntry(cacheKey);
+    }
+  }
+
+  const storage = getLocalStorage();
+  if (!storage) return;
+
+  for (const cacheKey of listPrefixedLocalStorageKeys(storage)) {
+    const parsed = getLocalStorageParsed(cacheKey);
+    if (parsed === undefined || !isValidCacheEntry(parsed)) {
+      console.warn(`Removed corrupt localStorage entry for key "${cacheKey}"`);
+      removeLocalStorageEntry(cacheKey);
+      memoryExpirationMap.delete(cacheKey);
+      continue;
+    }
+    if (parsed.expiry !== undefined && now > parsed.expiry) {
+      removeLocalStorageEntry(cacheKey);
+      removeMemoryOnly(cacheKey);
+    }
+  }
+}
+
+function getPersistentAndExpirationCount(): {
+  persistentCount: number;
+  expirationCount: number;
+} {
+  let persistentCount = 0;
+  let expirationCount = 0;
+  const now = Date.now();
+  const countedPersistedKeys = new Set<string>();
+
+  const storage = getLocalStorage();
+  if (storage) {
+    for (const cacheKey of listPrefixedLocalStorageKeys(storage)) {
+      const parsed = getLocalStorageParsed(cacheKey);
+      if (
+        isValidCacheEntry(parsed) &&
+        (parsed.expiry === undefined || now <= parsed.expiry)
+      ) {
+        persistentCount++;
+        countedPersistedKeys.add(cacheKey);
+        if (parsed.expiry !== undefined) expirationCount++;
+      }
+    }
+  }
+
+  for (const [cacheKey, { entry }] of memoryCache) {
+    if (
+      !countedPersistedKeys.has(cacheKey) &&
+      entry.expiry !== undefined &&
+      now <= entry.expiry
+    ) {
+      expirationCount++;
+    }
+  }
+
+  return { persistentCount, expirationCount };
+}
+
 /**
- * Sets the maximum size limit for the in-memory cache in bytes, evicting the least recently used entries when exceeded.
- * @param bytes - Maximum size in bytes (null or <= 0 disables the limit).
- * @param entries - Maximum number of entries (null or <= 0 disables the limit, optional).
+ * Registers an internal hook called whenever keys are invalidated or cleared.
+ * @internal
+ */
+export function registerInvalidationHook(hook: InvalidationHook): () => void {
+  internalInvalidationHooks.add(hook);
+  return () => {
+    internalInvalidationHooks.delete(hook);
+  };
+}
+
+/**
+ * Subscribes a mounted component/hook to invalidation notifications for a key.
+ * @internal
+ */
+export function subscribeToInvalidation(
+  serializedKey: string | undefined,
+  listener: () => void
+): () => void {
+  if (!serializedKey || !isValidCacheKey(serializedKey)) {
+    globalInvalidationListeners.add(listener);
+    return () => {
+      globalInvalidationListeners.delete(listener);
+    };
+  }
+
+  let set = keyInvalidationListeners.get(serializedKey);
+  if (!set) {
+    set = new Set();
+    keyInvalidationListeners.set(serializedKey, set);
+  }
+  set.add(listener);
+
+  return () => {
+    const listeners = keyInvalidationListeners.get(serializedKey);
+    if (!listeners) return;
+    listeners.delete(listener);
+    if (listeners.size === 0) {
+      keyInvalidationListeners.delete(serializedKey);
+    }
+  };
+}
+
+function notifyInvalidation(serializedKey?: string): void {
+  for (const hook of Array.from(internalInvalidationHooks)) {
+    hook(serializedKey);
+  }
+
+  if (serializedKey !== undefined) {
+    const listeners = keyInvalidationListeners.get(serializedKey);
+    if (listeners) {
+      for (const listener of Array.from(listeners)) {
+        listener();
+      }
+    }
+    return;
+  }
+
+  for (const listeners of Array.from(keyInvalidationListeners.values())) {
+    for (const listener of Array.from(listeners)) {
+      listener();
+    }
+  }
+  for (const listener of Array.from(globalInvalidationListeners)) {
+    listener();
+  }
+}
+
+/**
+ * Sets the maximum size limit for the in-memory cache in bytes and/or entry count,
+ * immediately evicting least recently used entries if limits are currently exceeded.
  */
 function setCacheSizeLimit(
   bytes: number | null,
   entries: number | null = null
-) {
-  cache.MAX_CACHE_BYTES = bytes !== null && bytes > 0 ? bytes : null;
-  cache.MAX_CACHE_ENTRIES = entries !== null && entries > 0 ? entries : null;
+): void {
+  cacheState.MAX_CACHE_BYTES =
+    bytes !== null && Number.isFinite(bytes) && bytes > 0 ? bytes : null;
+  cacheState.MAX_CACHE_ENTRIES =
+    entries !== null && Number.isFinite(entries) && entries > 0
+      ? Math.floor(entries)
+      : null;
+
+  if (cacheState.MAX_CACHE_BYTES !== null) {
+    let total = 0;
+    for (const [key, item] of memoryCache) {
+      item.size = estimateCacheEntrySize(item.entry, key);
+      total += item.size;
+    }
+    cacheState.currentCacheBytes = total;
+  } else {
+    for (const item of memoryCache.values()) {
+      item.size = 0;
+    }
+    cacheState.currentCacheBytes = 0;
+  }
+
+  evictMemoryForIncoming(0);
+  evictMemoryForMaxEntries();
+}
+
+/**
+ * Enables or disables default in-memory caching in non-browser (SSR/Node) environments.
+ * Disabled by default to prevent cross-request data leaks between users during SSR.
+ */
+function setServerCacheEnabled(enabled: boolean): void {
+  cacheState.serverCacheEnabled = Boolean(enabled);
 }
 
 /**
  * Sets a custom storage implementation or reverts to default memory and localStorage.
- * @param storage - A `CustomCacheStorage` object or `null` to revert to default.
  */
-function setCustomStorage(storage: CustomCacheStorage | null) {
-  cache.customStorage = storage;
+function setCustomStorage(storage: CustomCacheStorage | null): void {
+  cacheState.customStorage = storage;
+  customStorageExpirationMap.clear();
+  customStorageVersionMap.clear();
 }
 
 /**
- * Manually triggers cleanup of expired cache entries from both custom and memory storage.
+ * Manually triggers cleanup of expired cache entries from both custom and memory/localStorage storage.
  */
-function cleanupCache() {
-  cache.cleanupFromCustomStorage();
-  cache.cleanupFromMemoryStorage();
+function cleanupCache(): void {
+  cleanupCustomStorage();
+  cleanupMemoryStorage();
 }
 
 /**
  * Starts periodic cleanup of expired cache entries at the specified interval.
- * @param intervalMs - Interval in milliseconds between cleanups (default: 60000).
  */
 function startAutomaticCacheCleanup(
   intervalMs: number = DEFAULT_CLEANUP_INTERVAL_MS
-) {
-  if (intervalMs <= 0 || isNaN(intervalMs)) return;
-  if (cache.cleanupInterval) return;
-  cache.cleanupInterval = setInterval(cleanupCache, intervalMs);
+): void {
+  if (!Number.isFinite(intervalMs) || intervalMs <= 0) return;
+  if (cacheState.cleanupInterval !== null) return;
+  const interval = setInterval(cleanupCache, intervalMs);
+  if (typeof (interval as { unref?: () => void }).unref === "function") {
+    (interval as { unref: () => void }).unref();
+  }
+  cacheState.cleanupInterval = interval;
 }
 
 /**
  * Stops periodic cache cleanup, if active.
  */
-function stopAutomaticCacheCleanup() {
-  if (cache.cleanupInterval) {
-    clearInterval(cache.cleanupInterval);
-    cache.cleanupInterval = null;
+function stopAutomaticCacheCleanup(): void {
+  if (cacheState.cleanupInterval !== null) {
+    clearInterval(cacheState.cleanupInterval);
+    cacheState.cleanupInterval = null;
   }
 }
 
 /**
- * Retrieves the current status of the cache system, including entry counts and cleanup state.
- * @returns An object with cache status details, including whether custom storage is used, total entries, persistent entries, expiring entries, and cleanup activity.
+ * Retrieves the current status of the cache system.
  */
-function getCacheStatus() {
-  const isCleanupActive = cache.cleanupInterval !== null;
-  if (cache.customStorage) {
+function getCacheStatus(): CacheStatus {
+  const isCleanupActive = cacheState.cleanupInterval !== null;
+  const isServerCacheEnabled = cacheState.serverCacheEnabled;
+
+  if (cacheState.customStorage) {
     try {
-      const status = cache.customStorage.status?.();
+      const status = cacheState.customStorage.status?.();
       return {
         isCustomStorage: true,
         entryCount: status?.entryCount,
         persistentCount: status?.persistentCount,
         expirationCount: status?.expirationCount,
         isCleanupActive,
+        isServerCacheEnabled,
       };
     } catch (error) {
       console.warn(`Failed to retrieve custom storage status: ${error}`);
@@ -488,126 +702,176 @@ function getCacheStatus() {
         persistentCount: undefined,
         expirationCount: undefined,
         isCleanupActive,
+        isServerCacheEnabled,
       };
     }
   }
+
   const { persistentCount, expirationCount } =
-    cache.getPersistentAndExpirationCount();
+    getPersistentAndExpirationCount();
   return {
     isCustomStorage: false,
     entryCount: memoryCache.size,
     persistentCount,
     expirationCount,
     isCleanupActive,
+    isServerCacheEnabled,
   };
 }
 
 /**
- * Clears all cache entries, optionally including localStorage.
- * @param options - Configuration options (optional).
- * @param options.clearLocalStorage - If true, clears localStorage entries (default: true).
+ * Clears all cache entries, optionally including all prefixed `localStorage` entries.
  */
-function clearCache(
-  options: { clearLocalStorage?: boolean } = { clearLocalStorage: true }
-) {
-  cache.clearFromCustomStorage();
-  if (!cache.customStorage) {
-    if (options.clearLocalStorage && isLocalStorageAvailable) {
-      for (const [key] of memoryCache) {
-        operateOnLocalStorage(key, "remove");
+function clearCache(options: { clearLocalStorage?: boolean } = {}): void {
+  const { clearLocalStorage = true } = options;
+
+  if (cacheState.customStorage) {
+    if (cacheState.customStorage.clear) {
+      try {
+        cacheState.customStorage.clear();
+        customStorageExpirationMap.clear();
+        customStorageVersionMap.clear();
+      } catch (error) {
+        console.warn(`Custom storage clear failed: ${error}`);
+      }
+    } else {
+      console.warn(
+        "Clear custom storage is not supported; implement clear() in your CustomCacheStorage."
+      );
+    }
+    for (const hook of Array.from(internalInvalidationHooks)) {
+      hook(undefined);
+    }
+    return;
+  }
+
+  if (clearLocalStorage) {
+    const storage = getLocalStorage();
+    if (storage) {
+      for (const cacheKey of listPrefixedLocalStorageKeys(storage)) {
+        removeLocalStorageEntry(cacheKey);
       }
     }
-    memoryCache.clear();
-    accessOrder.clear();
-    memoryExpirationMap.clear();
-    cache.currentCacheBytes = 0;
+  }
+
+  memoryCache.clear();
+  memoryExpirationMap.clear();
+  cacheState.currentCacheBytes = 0;
+
+  for (const hook of Array.from(internalInvalidationHooks)) {
+    hook(undefined);
   }
 }
 
 /**
- * Deletes a cache entry based on its key.
- * @internal - Intended for internal use within the EnhancedSuspense package.
- * @param cacheKey - The unique string identifier for the cache entry.
+ * Deletes a specific cache entry without forcing mounted components to refetch.
  */
-export function deleteCache(cacheKey: string) {
-  if (!isValidCacheKey(cacheKey)) return;
-  cache.deleteFromCustomStorage(cacheKey);
-  if (!cache.customStorage) {
-    const cacheEntry = memoryCache.get(cacheKey);
-    cache.currentCacheBytes -= cacheEntry
-      ? estimateCacheEntrySize(cacheEntry, cacheKey)
-      : 0;
-    memoryCache.delete(cacheKey);
-    accessOrder.delete(cacheKey);
-    operateOnLocalStorage(cacheKey, "remove");
-    memoryExpirationMap.delete(cacheKey);
-  }
+function deleteCacheEntry(resourceId: ResourceId): void {
+  const key = serializeResourceId(resourceId);
+  if (!key) return;
+  deleteCache(key);
 }
 
 /**
- * Stores a value in the cache with a key and an optional TTL.
- * @internal - Intended for internal use within the EnhancedSuspense package.
- * @param cacheKey - The unique string identifier for the cache entry.
- * @param value - The value to store (any type).
- * @param ttl - Optional time-to-live in milliseconds.
- * @param persist - If true, stores in localStorage in addition to memory; if false, only in memory (default: false).
+ * Deletes cached data for `resourceId` (or all entries if omitted) and triggers
+ * mounted `EnhancedSuspense` components watching that resource to refetch.
+ */
+function invalidate(resourceId?: ResourceId): void {
+  if (resourceId === undefined) {
+    clearCache();
+    notifyInvalidation(undefined);
+    return;
+  }
+
+  const key = serializeResourceId(resourceId);
+  if (!key || !isValidCacheKey(key)) return;
+  deleteCache(key);
+  notifyInvalidation(key);
+}
+
+/**
+ * Deletes a cache entry by serialized key.
+ * @internal
+ */
+export function deleteCache(cacheKey: string): void {
+  if (!isValidCacheKey(cacheKey)) return;
+  if (cacheState.customStorage) {
+    deleteFromCustomStorage(cacheKey);
+    return;
+  }
+  if (!canUseDefaultMemoryCache()) return;
+  removeMemoryOnly(cacheKey);
+  removeLocalStorageEntry(cacheKey);
+}
+
+/**
+ * Stores a value in the cache with an optional TTL, persistence flag, and version.
+ * Returns `true` if the value was stored, or `false` if skipped (invalid key or SSR disabled).
+ * @internal
  */
 export function setCache(
   cacheKey: string,
   value: any,
   ttl?: number,
-  persist: boolean = false
-) {
-  if (!isValidCacheKey(cacheKey)) return;
-  cache.setCustomStorage(cacheKey, value, ttl, persist);
-  if (!cache.customStorage) {
-    const cacheEntry: CacheEntry = {
-      value,
-      expiry: isValidTTL(ttl) ? Date.now() + ttl! : undefined,
-    };
-    const cacheEntrySize = estimateCacheEntrySize(cacheEntry, cacheKey);
-    cache.freeMemory(cacheKey, cacheEntrySize);
-    cache.setMemoryStorage(cacheKey, cacheEntry, cacheEntrySize, ttl, persist);
+  persist: boolean = false,
+  version?: number
+): boolean {
+  if (!isValidCacheKey(cacheKey)) return false;
+
+  if (cacheState.customStorage) {
+    setCustomStorageEntry(cacheKey, value, ttl, persist, version);
+    return true;
   }
+
+  if (!canUseDefaultMemoryCache()) return false;
+
+  const entry: CacheEntry = {
+    value,
+    expiry: isValidTTL(ttl) ? Date.now() + ttl : undefined,
+    version,
+  };
+  writeMemoryEntry(cacheKey, entry, persist);
+  return true;
 }
 
 /**
- * Retrieves a value from the cache if it exists and has not expired, prioritizing memory.
- * @internal - Intended for internal use within the EnhancedSuspense package.
- * @param cacheKey - The unique string identifier for the cache entry.
- * @returns The stored value or undefined if not found or expired.
+ * Retrieves a value from the cache if it exists, has not expired, and matches `version`.
+ * @internal
  */
-export function getCache(cacheKey: string) {
+export function getCache(
+  cacheKey: string,
+  expectedVersion?: number
+): CacheEntry | null {
   if (!isValidCacheKey(cacheKey)) return null;
-  return cache.customStorage
-    ? cache.getFromCustomStorage(cacheKey)
-    : cache.getFromMemoryStorage(cacheKey);
+  return cacheState.customStorage
+    ? getFromCustomStorage(cacheKey, expectedVersion)
+    : getFromMemoryStorage(cacheKey, expectedVersion);
 }
 
-type Cache = Readonly<{
+type CacheAPI = Readonly<{
   setCacheSizeLimit(bytes: number | null, entries?: number | null): void;
+  setServerCacheEnabled(enabled: boolean): void;
   setCustomStorage(storage: CustomCacheStorage | null): void;
   cleanupCache(): void;
   startAutomaticCacheCleanup(intervalMs?: number): void;
   stopAutomaticCacheCleanup(): void;
-  getCacheStatus(): {
-    isCustomStorage: boolean;
-    entryCount: number | undefined;
-    persistentCount: number | undefined;
-    expirationCount: number | undefined;
-    isCleanupActive: boolean;
-  };
+  getCacheStatus(): CacheStatus;
   clearCache(options?: { clearLocalStorage?: boolean }): void;
+  delete(resourceId: ResourceId): void;
+  invalidate(resourceId?: ResourceId): void;
 }>;
 
-const cacheAPI: Cache = {
+const cacheAPI: CacheAPI = Object.freeze({
   setCacheSizeLimit,
+  setServerCacheEnabled,
   setCustomStorage,
   cleanupCache,
   startAutomaticCacheCleanup,
   stopAutomaticCacheCleanup,
   getCacheStatus,
   clearCache,
-} as const;
+  delete: deleteCacheEntry,
+  invalidate,
+});
 
 export default cacheAPI;

@@ -1,116 +1,132 @@
-import type { Usable, ReactNode } from "react";
+import type { Context, ErrorInfo, ReactNode, Usable } from "react";
+
+/**
+ * Identifier for an async resource. Can be a string or a tuple/array of
+ * dependency values (serialized deterministically, like React Query keys).
+ */
+export type ResourceId = string | readonly unknown[];
+
+/**
+ * Context object passed to resource factory functions (`children`).
+ */
+export type ResourceContext = {
+  signal: AbortSignal;
+};
+
+/**
+ * Factory function returning a Promise for an async resource.
+ */
+export type ResourceFactory<T> = (context: ResourceContext) => Promise<T>;
 
 export type BackoffStrategy =
   | "exponential"
   | "linear"
   | ((attempt: number, retryDelay: number) => number);
 
-type ESServerComponentWithOnSuccessProps<T> = {
-  timeoutFallbacks?: ReactNode[] | undefined;
+export type ShouldRetryFn = (error: unknown, attempt: number) => boolean;
+
+export type OnErrorFallback = (error: Error, retry: () => void) => ReactNode;
+
+type CommonCacheProps = {
+  cache?: boolean | undefined;
   cacheTTL?: number | undefined;
   cacheVersion?: number | undefined;
   cachePersist?: boolean | undefined;
-  fallback?: ReactNode | undefined;
-  // productionPropsErrorFallback?: ReactNode | undefined;
-  cache?: boolean | undefined;
-  retry?: boolean | undefined;
-  onError?: undefined;
-  timeouts?: undefined;
-  resourceId?: undefined;
-  children: Usable<T>;
-  onSuccess: (data: T) => ReactNode;
-  retryCount?: number | undefined;
-  retryDelay?: number | undefined;
-  retryBackoff?: "exponential" | "linear" | undefined;
-  onRetryFallback?: undefined;
 };
 
-type ESServerComponentNoOnSuccessProps<T> = {
+type CommonRetryProps = {
+  retry?: boolean | undefined;
+  retryCount?: number | undefined;
+  retryDelay?: number | undefined;
+  retryBackoff?: BackoffStrategy | undefined;
+  shouldRetry?: ShouldRetryFn | undefined;
+  onRetryFallback?: ((attempt: number) => ReactNode) | undefined;
+};
+
+type CommonTimeoutProps = {
+  timeouts?: number[] | undefined;
   timeoutFallbacks?: ReactNode[] | undefined;
-  cacheTTL?: number | undefined;
-  cacheVersion?: number | undefined;
-  cachePersist?: boolean | undefined;
-  retryCount?: number | undefined;
-  retryDelay?: number | undefined;
-  retryBackoff?: "exponential" | "linear" | undefined;
-  onRetryFallback?: undefined;
-  fallback?: ReactNode | undefined;
-  // productionPropsErrorFallback?: ReactNode | undefined;
-  cache?: boolean | undefined;
-  retry?: boolean | undefined;
-  onError?: undefined;
-  timeouts?: undefined;
-  resourceId?: undefined;
-  children?:
-    | ReactNode
-    | Usable<T extends ReactNode ? T : ReactNode>
-    | undefined;
-  onSuccess?: undefined;
 };
 
+type CommonErrorProps = {
+  onError?: OnErrorFallback | undefined;
+  onCatch?: ((error: Error, errorInfo: ErrorInfo) => void) | undefined;
+};
+
+type CommonBaseProps = {
+  fallback?: ReactNode | undefined;
+  resourceId?: ResourceId | undefined;
+} & CommonCacheProps &
+  CommonRetryProps &
+  CommonTimeoutProps &
+  CommonErrorProps;
+
+/**
+ * Server-compatible subset of props (no client-only props or function children).
+ */
 export type ESServerComponentProps<T> =
-  | ESServerComponentWithOnSuccessProps<T>
-  | ESServerComponentNoOnSuccessProps<T>;
+  | {
+      fallback?: ReactNode | undefined;
+      children: Usable<T>;
+      onSuccess: (data: T) => ReactNode;
+    }
+  | {
+      fallback?: ReactNode | undefined;
+      children?: ReactNode | Usable<ReactNode> | Context<any> | undefined;
+      onSuccess?: undefined;
+    };
 
-type ESClientComponentWithOnSuccessProps<T> = {
-  timeoutFallbacks?: ReactNode[] | undefined;
-  cacheTTL?: number | undefined;
-  cacheVersion?: number | undefined;
-  cachePersist?: boolean | undefined;
-  fallback?: ReactNode | undefined;
-  // productionPropsErrorFallback?: ReactNode | undefined;
-  cache?: boolean | undefined;
-  retry?: boolean | undefined;
-  onError?: ((error: Error) => ReactNode) | undefined;
-  timeouts?: number[] | undefined;
-  resourceId?: string | undefined;
-  children?: (() => Promise<T>) | Usable<T> | undefined;
+export type ESClientComponentWithOnSuccessContextProps<T> = CommonBaseProps & {
+  children: Context<T>;
   onSuccess: (data: T) => ReactNode;
-  retryCount?: number | undefined;
-  retryDelay?: number | undefined;
-  retryBackoff?:
-    | "exponential"
-    | "linear"
-    | ((attempt: number, retryDelay: number) => number)
-    | undefined;
-  onRetryFallback?: ((attempt: number) => ReactNode) | undefined;
 };
 
-type ESClientComponentNoOnSuccessProps<T> = {
-  timeoutFallbacks?: ReactNode[] | undefined;
-  cacheTTL?: number | undefined;
-  cacheVersion?: number | undefined;
-  cachePersist?: boolean | undefined;
-  fallback?: ReactNode | undefined;
-  // productionPropsErrorFallback?: ReactNode | undefined;
-  cache?: boolean | undefined;
-  retry?: boolean | undefined;
-  onError?: ((error: Error) => ReactNode) | undefined;
-  timeouts?: number[] | undefined;
-  resourceId?: string | undefined;
+export type ESClientComponentWithOnSuccessPromiseProps<T> = CommonBaseProps & {
+  children: PromiseLike<T>;
+  onSuccess: (data: T) => ReactNode;
+};
+
+export type ESClientComponentWithOnSuccessFactoryProps<T> = CommonBaseProps & {
+  children: ResourceFactory<T>;
+  onSuccess: (data: T) => ReactNode;
+};
+
+export type ESClientComponentWithOnSuccessProps<T> =
+  | ESClientComponentWithOnSuccessContextProps<T>
+  | ESClientComponentWithOnSuccessPromiseProps<T>
+  | ESClientComponentWithOnSuccessFactoryProps<T>;
+
+export type ESClientComponentNoOnSuccessContextProps<T extends ReactNode> =
+  CommonBaseProps & {
+    children: Context<T>;
+    onSuccess?: undefined;
+  };
+
+export type ESClientComponentNoOnSuccessProps = CommonBaseProps & {
   children?:
     | ReactNode
-    | Usable<T extends ReactNode ? T : ReactNode>
-    | (() => Promise<T extends ReactNode ? T : ReactNode>)
+    | PromiseLike<ReactNode>
+    | ResourceFactory<ReactNode>
     | undefined;
   onSuccess?: undefined;
-  retryCount?: number | undefined;
-  retryDelay?: number | undefined;
-  retryBackoff?:
-    | "exponential"
-    | "linear"
-    | ((attempt: number, retryDelay: number) => number)
-    | undefined;
-  onRetryFallback?: ((attempt: number) => ReactNode) | undefined;
 };
 
-export type ESClientComponentProps<T> =
+export type ESClientComponentProps<T = ReactNode> =
   | ESClientComponentWithOnSuccessProps<T>
-  | ESClientComponentNoOnSuccessProps<T>;
+  | ESClientComponentNoOnSuccessContextProps<T extends ReactNode ? T : ReactNode>
+  | ESClientComponentNoOnSuccessProps;
 
-export type EnhancedSuspenseProps<T> =
-  | ESClientComponentProps<T>
-  | ESServerComponentProps<T>;
+export type EnhancedSuspenseProps<T = ReactNode> = ESClientComponentProps<T>;
+
+export type EnhancedSuspenseComponent = {
+  <T>(props: ESClientComponentWithOnSuccessContextProps<T>): ReactNode;
+  <T>(props: ESClientComponentWithOnSuccessPromiseProps<T>): ReactNode;
+  <T>(props: ESClientComponentWithOnSuccessFactoryProps<T>): ReactNode;
+  <T extends ReactNode>(
+    props: ESClientComponentNoOnSuccessContextProps<T>
+  ): ReactNode;
+  (props: ESClientComponentNoOnSuccessProps): ReactNode;
+};
 
 export type UseProps<T> = {
   onSuccess: (data: T) => ReactNode;
