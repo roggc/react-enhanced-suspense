@@ -168,22 +168,33 @@ export function Invalidate({ resourceId }: { resourceId: ResourceId }) {
 }
 ```
 
-2. **Have your mutation Server Function return `<Invalidate />` with a unique `key`:**
+2. **Have your mutation Server Function return `<Invalidate />` (and optionally feedback UI like a `<Toast />`) with a unique `key`:**
 
 ```tsx
 "use server";
 
 import { Invalidate } from "@/components/invalidate";
+import { Toast } from "@/components/toast";
 
 export async function addTodo(title: string) {
   await db.todos.create({ title });
+  const mutationId = crypto.randomUUID();
   // The server decides which resources were affected—no client coupling!
-  // Pass a unique `key` so consecutive mutations remount and re-run the effect.
-  return <Invalidate key={crypto.randomUUID()} resourceId="todos" />;
+  // Pass a unique `key` so consecutive mutations remount and re-run effects.
+  return (
+    <>
+      <Toast key={`toast-${mutationId}`} message={`Added "${title}"`} />
+      <Invalidate key={mutationId} resourceId="todos" />
+    </>
+  );
 }
 ```
 
-3. **Call the mutation Server Function from any Client Component and render its returned UI:**
+3. **Call the mutation Server Function from a Client Component and render its returned UI:**
+
+There are two ways to trigger the mutation on the client:
+
+#### Option A (Recommended): React 19 `useActionState`
 
 ```tsx
 "use client";
@@ -204,12 +215,70 @@ export function AddTodoForm() {
       <button type="submit" disabled={isPending}>
         {isPending ? "Saving..." : "Add Todo"}
       </button>
-      {/* Renders the <Invalidate /> returned by the Server Function */}
+      {/* Renders the <Toast /> and <Invalidate /> returned by the Server Function */}
       {result}
     </form>
   );
 }
 ```
+
+- **Pros**: Runs strictly on user submit events (no risk of accidentally re-running a non-idempotent write on remount), provides `isPending` out of the box to disable the submit button and prevent duplicate submissions, and works natively with React 19 `<form action={...}>`.
+- **Cons**: Error UI, retries, and slow-operation feedback have to be handled manually.
+
+#### Option B: Declarative mutation with `EnhancedSuspense`
+
+```tsx
+"use client";
+
+import { useState, type FormEvent } from "react";
+import Suspense from "react-enhanced-suspense";
+import { addTodo } from "@/server-functions/todos";
+
+export function AddTodoForm() {
+  const [submission, setSubmission] = useState<{
+    id: number;
+    title: string;
+  } | null>(null);
+
+  function handleSubmit(e: FormEvent<HTMLFormElement>) {
+    e.preventDefault();
+    const form = e.currentTarget;
+    const title = String(new FormData(form).get("title") ?? "");
+    setSubmission((prev) => ({ id: (prev?.id ?? 0) + 1, title }));
+    form.reset();
+  }
+
+  return (
+    <form onSubmit={handleSubmit}>
+      <input name="title" placeholder="New todo..." required />
+      <button type="submit">Add Todo</button>
+      {submission && (
+        <Suspense
+          resourceId={["add-todo", submission.id]}
+          fallback={<span>Saving...</span>}
+          timeouts={[3000]}
+          timeoutFallbacks={[<span>Still saving...</span>]}
+          onError={(err, retry) => (
+            <span>
+              {err.message}{" "}
+              <button type="button" onClick={retry}>
+                Retry
+              </button>
+            </span>
+          )}
+        >
+          {() => addTodo(submission.title)}
+        </Suspense>
+      )}
+    </form>
+  );
+}
+```
+
+- **Pros**: Uses a single declarative primitive for both reads and writes; automatically gives you `fallback`, `timeouts`, `retry`, and `onError(error, retry)` while rendering server-returned UI such as `<Toast />` + `<Invalidate />`.
+- **Cons**: No `isPending` boolean outside `<Suspense>` to disable the submit button directly; avoid keeping `submission` in external/persisted state that could remount `<Suspense>` and re-execute a non-idempotent mutation.
+
+> **Which should you choose?** Use **`useActionState` (Option A)** as the default for mutations—it's safer against accidental duplicate writes and exposes `isPending` for form controls. Choose **`EnhancedSuspense` (Option B)** when you want declarative `onError` recovery, automatic retries, or progressive `timeouts` on the mutation using the exact same component and keep `submission` strictly local.
 
 4. **Fetch declaratively anywhere in the tree with `EnhancedSuspense`:**
 
