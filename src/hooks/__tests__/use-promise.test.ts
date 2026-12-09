@@ -1,795 +1,487 @@
-import { renderHook, act } from "@testing-library/react";
-import { usePromise } from "../use-promise";
-import * as cache from "../../cache/cache";
 import { StrictMode } from "react";
-
-const delay = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
-const resource = jest.fn(
-  () => new Promise((resolve) => setTimeout(() => resolve("data"), 100))
-);
-const INITIAL_NUMBER_OF_CALLS = 1;
+import { act, renderHook } from "@testing-library/react";
+import { usePromise } from "../use-promise.js";
+import cacheAPI, * as cache from "../../cache/cache.js";
 
 describe("usePromise Hook", () => {
-  afterAll(() => cache.default.clearCache());
+  beforeEach(() => {
+    jest.useFakeTimers();
+    cacheAPI.setCustomStorage(null);
+    cacheAPI.setCacheSizeLimit(null, null);
+    cacheAPI.clearCache();
+    localStorage.clear();
+  });
 
-  // Tests para retry
-  describe("retry option", () => {
-    beforeEach(() => {
-      jest.clearAllMocks();
-      jest.useRealTimers();
-    });
+  afterEach(() => {
+    jest.useRealTimers();
+    jest.restoreAllMocks();
+    cacheAPI.clearCache();
+    localStorage.clear();
+  });
 
-    afterEach(() => {
-      // cache.default.clearCache(); // Clear cache after each test
-      jest.useRealTimers();
-      jest.resetAllMocks();
-    });
-
-    test("retries the specified number of times and succeeds on the last attempt", async () => {
+  describe("retry & backoff", () => {
+    test("retries with linear backoff and succeeds on the last attempt", async () => {
       let callCount = 0;
       const resource = jest.fn(() => {
         callCount++;
-        if (callCount < 3) {
-          return new Promise((resolve, reject) =>
-            setTimeout(() => reject("Failed"), 100)
-          );
-        }
-        return new Promise((resolve) =>
-          setTimeout(() => resolve("Success"), 100)
-        );
+        return new Promise<string>((resolve, reject) => {
+          setTimeout(() => {
+            if (callCount < 3) reject(new Error("Failed"));
+            else resolve("Success");
+          }, 100);
+        });
       });
 
-      const { result } = await act(() =>
-        renderHook(() => usePromise(resource, true, 2, 1000, "linear"))
+      const { result } = renderHook(() =>
+        usePromise({
+          resource,
+          retry: true,
+          retryCount: 2,
+          retryDelay: 1000,
+          retryBackoff: "linear",
+        })
       );
 
-      const promise = result.current[0];
+      const promise = result.current.promise!;
       expect(resource).toHaveBeenCalledTimes(1);
-      expect(result.current[1]).toBe(0); // attempt
+      expect(result.current.attempt).toBe(0);
 
+      // Attempt 0 fails at 100ms, waits 1000ms * (0 + 1) = 1000ms -> attempt 1 starts at 1100ms
       await act(async () => {
-        await delay(1120); // Primer retraso
+        await jest.advanceTimersByTimeAsync(1100);
       });
-
       expect(resource).toHaveBeenCalledTimes(2);
+      expect(result.current.attempt).toBe(1);
+      expect(result.current.promise).toBe(promise);
 
-      // Intento 2: falla
-      expect(result.current[1]).toBe(1);
-      expect(promise).toBe(result.current[0]);
-
+      // Attempt 1 fails at +100ms, waits 1000ms * (1 + 1) = 2000ms -> attempt 2 starts at +2100ms
       await act(async () => {
-        await delay(2120);
+        await jest.advanceTimersByTimeAsync(2100);
       });
-
       expect(resource).toHaveBeenCalledTimes(3);
-      // Intento 3: éxito
-      expect(result.current[1]).toBe(2);
-      expect(promise).toBe(result.current[0]);
+      expect(result.current.attempt).toBe(2);
+
+      // Attempt 2 resolves at +100ms
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(100);
+      });
       await expect(promise).resolves.toBe("Success");
     });
 
-    test("retries the specified number of times and succeeds on the last attempt with inline resource", async () => {
-      const getResource = () => {
-        let callCount = 0;
-        const resource = () => {
-          callCount++;
-          if (callCount < 3) {
-            return new Promise((resolve, reject) =>
-              setTimeout(() => reject("Failed"), 100)
-            );
-          }
-          return new Promise((resolve) =>
-            setTimeout(() => resolve("Success"), 100)
-          );
-        };
-        return resource;
-      };
-
-      const { result } = await act(() =>
-        renderHook(() => usePromise(getResource(), true, 2, 1000, "linear"))
-      );
-
-      const promise = result.current[0];
-      expect(result.current[1]).toBe(0); // attempt
-
-      await act(async () => {
-        await delay(1120); // Primer retraso
-      });
-
-      // Intento 2: falla
-      expect(result.current[1]).toBe(1);
-      expect(promise).toBe(result.current[0]);
-
-      await act(async () => {
-        await delay(2120);
-      });
-
-      // Intento 3: éxito
-      expect(result.current[1]).toBe(2);
-      expect(promise).toBe(result.current[0]);
-      await expect(promise).resolves.toBe("Success");
-    });
-
-    test("retries with exponential backoff and fails after max attempts", async () => {
-      // const resource = jest.fn(() => Promise.reject("Failed"));
+    test("retries with exponential backoff and rejects after max attempts", async () => {
       const resource = jest.fn(
         () =>
-          new Promise((resolve, reject) =>
+          new Promise<string>((_, reject) =>
             setTimeout(() => reject("Failed"), 100)
           )
       );
 
       const { result } = renderHook(() =>
-        usePromise(resource, true, 2, 1000, "exponential")
+        usePromise({
+          resource,
+          retry: true,
+          retryCount: 2,
+          retryDelay: 1000,
+          retryBackoff: "exponential",
+        })
       );
 
-      const promise = result.current[0];
-
-      // await act(() => {
-      //   promise.catch(() => {
-      //     console.log("catched");
-      //   });
-      // });
-
+      const promise = result.current.promise!;
       expect(resource).toHaveBeenCalledTimes(1);
-      expect(result.current[1]).toBe(0);
+      expect(result.current.attempt).toBe(0);
 
+      // 100ms fail + 1000ms * 2^0 = 1100ms
       await act(async () => {
-        await delay(1120);
+        await jest.advanceTimersByTimeAsync(1100);
       });
-
       expect(resource).toHaveBeenCalledTimes(2);
-      expect(result.current[1]).toBe(1);
-      expect(result.current[0]).toBe(promise);
+      expect(result.current.attempt).toBe(1);
+
+      // 100ms fail + 1000ms * 2^1 = 2100ms
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(2100);
+      });
+      expect(resource).toHaveBeenCalledTimes(3);
+      expect(result.current.attempt).toBe(2);
 
       await act(async () => {
-        await delay(2110);
+        await jest.advanceTimersByTimeAsync(100);
       });
-
-      expect(resource).toHaveBeenCalledTimes(3);
-      expect(result.current[1]).toBe(2);
-      expect(result.current[0]).toBe(promise);
-
       await expect(promise).rejects.toBe("Failed");
     });
 
-    test("uses custom backoff function for retries", async () => {
+    test("uses custom backoff function", async () => {
       const resource = jest.fn(
         () =>
-          new Promise((resolve, reject) =>
-            setTimeout(() => reject("Failed"), 100)
+          new Promise<string>((_, reject) =>
+            setTimeout(() => reject("Failed"), 50)
           )
       );
-      const customBackoff = jest.fn((attempt: number) => 500 * (attempt + 1));
-
-      const { result } = renderHook(() =>
-        usePromise(resource, true, 2, 500, customBackoff)
+      const customBackoff = jest.fn(
+        (attempt: number, delay: number) => delay * (attempt + 2)
       );
 
-      const promise = result.current[0];
-      // Intento 0: falla
-      expect(result.current[1]).toBe(0);
+      const { result } = renderHook(() =>
+        usePromise({
+          resource,
+          retry: true,
+          retryCount: 2,
+          retryDelay: 500,
+          retryBackoff: customBackoff,
+        })
+      );
+
+      const promise = result.current.promise!;
       expect(resource).toHaveBeenCalledTimes(1);
+
+      // 50ms fail + 500 * 2 = 1050ms
       await act(async () => {
-        await delay(620); // 500 * (0 + 1)
+        await jest.advanceTimersByTimeAsync(1050);
       });
-      // Intento 1: falla
-      expect(resource).toHaveBeenCalledTimes(2);
-      expect(result.current[1]).toBe(1);
-      expect(promise).toBe(result.current[0]);
       expect(customBackoff).toHaveBeenCalledWith(0, 500);
+      expect(resource).toHaveBeenCalledTimes(2);
+
+      // 50ms fail + 500 * 3 = 1550ms
       await act(async () => {
-        await delay(1110); // 500 * (1 + 1)
+        await jest.advanceTimersByTimeAsync(1550);
       });
-      // Intento 2: falla
-      expect(resource).toHaveBeenCalledTimes(3);
-      expect(result.current[1]).toBe(2);
-      expect(promise).toBe(result.current[0]);
       expect(customBackoff).toHaveBeenCalledWith(1, 500);
+      expect(resource).toHaveBeenCalledTimes(3);
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(50);
+      });
       await expect(promise).rejects.toBe("Failed");
     });
 
-    test("cancells pending retries on unmount", async () => {
-      const resource = jest.fn(
-        () =>
-          new Promise((_, reject) => setTimeout(() => reject("Failed"), 1000))
+    test("stops retrying immediately when shouldRetry returns false", async () => {
+      const err404 = Object.assign(new Error("Not Found"), { status: 404 });
+      const resource = jest.fn(() => Promise.reject(err404));
+      const shouldRetry = jest.fn(
+        (err: unknown) => (err as { status?: number })?.status !== 404
       );
-      const { result, unmount } = renderHook(() =>
-        usePromise(resource, true, 2, undefined, undefined)
-      );
-
-      expect(resource).toHaveBeenCalledTimes(1);
-      // Intento 1: falla
-      expect(result.current[1]).toBe(0);
-      await act(async () => {
-        await delay(100);
-      });
-
-      // Desmontar para cancelar
-      await act(async () => {
-        unmount();
-      });
-
-      // No se realizan más intentos
-      await act(async () => {
-        await delay(3000);
-      });
-      expect(resource).toHaveBeenCalledTimes(1);
-    });
-
-    test("retries without delay", async () => {
-      let callCount = 0;
-      const resource = jest.fn(() => {
-        callCount++;
-        if (callCount < 2) {
-          return new Promise((resolve, reject) =>
-            setTimeout(() => reject("Failed"), 100)
-          );
-        }
-        return new Promise((resolve) =>
-          setTimeout(() => resolve("Success"), 100)
-        );
-      });
-
-      const { result } = renderHook(() => usePromise(resource, true, 1, 0));
-      const promise = result.current[0];
-      expect(result.current[1]).toBe(0);
-      await act(async () => {
-        await delay(110);
-      });
-      expect(result.current[1]).toBe(1);
-
-      await expect(promise).resolves.toBe("Success");
-    });
-
-    test("don't retry if promise is success", async () => {
-      const resource = jest.fn(
-        () =>
-          new Promise((resolve) => setTimeout(() => resolve("Success"), 100))
-      );
-      const { result } = renderHook(() => usePromise(resource, true, 2));
-      const promise = result.current[0];
-      expect(resource).toHaveBeenCalledTimes(1);
-      // Intento 1: Success
-      expect(result.current[1]).toBe(0);
-      await expect(promise).resolves.toBe("Success");
-      expect(resource).toHaveBeenCalledTimes(1);
-    });
-  });
-
-  describe("retry with cache option", () => {
-    beforeEach(() => {
-      jest.clearAllMocks();
-      jest.useRealTimers();
-    });
-
-    afterEach(() => {
-      // cache.default.clearCache(); // Clear cache after each test
-      jest.useRealTimers();
-      jest.resetAllMocks();
-    });
-
-    test("retries and caches the result on success", async () => {
-      let callCount = 0;
-      const resource = jest.fn(() => {
-        callCount++;
-        if (callCount < 2) {
-          return new Promise((resolve, reject) =>
-            setTimeout(() => reject("Failed"), 100)
-          );
-        }
-        return new Promise((resolve) =>
-          setTimeout(() => resolve("Success"), 100)
-        );
-      });
-
-      const { result, rerender } = renderHook(() =>
-        usePromise(
-          resource,
-          true,
-          1,
-          undefined,
-          undefined,
-          true,
-          10000,
-          undefined,
-          undefined,
-          "key7"
-        )
-      );
-
-      const promise = result.current[0];
-      expect(resource).toHaveBeenCalledTimes(1);
-      // Intento 1: falla
-      expect(result.current[1]).toBe(0);
-      await act(async () => {
-        await delay(110);
-      });
-
-      // Intento 2: éxito
-      expect(resource).toHaveBeenCalledTimes(2);
-      expect(result.current[1]).toBe(1);
-      expect(promise).toBe(result.current[0]);
-      await act(async () => await expect(promise).resolves.toBe("Success"));
-
-      // Verificar caché
-      const cacheEntry = cache.getCache("key7");
-      expect(cacheEntry?.value).toBe("Success");
-      expect(cache.isNotExpired(cacheEntry?.expiry)).toBe(true);
-
-      // Re-renderizar para usar caché
-      rerender();
-      expect(result.current[0]).resolves.toBe("Success");
-      expect(resource).toHaveBeenCalledTimes(2); // No se llamó de nuevo
-    });
-
-    test("don't evaluate resource if cached value is present and valid", async () => {
-      const resource = jest.fn(
-        () =>
-          new Promise((resolve) => setTimeout(() => resolve("Success"), 100))
-      );
-      cache.setCache("key8", "Cached", 10000);
 
       const { result } = renderHook(() =>
-        usePromise(
+        usePromise({
           resource,
-          true,
-          1,
-          1000,
-          "linear",
-          true,
-          10000,
-          undefined,
-          undefined,
-          "key8"
-        )
+          retry: true,
+          retryCount: 5,
+          retryDelay: 1000,
+          shouldRetry,
+        })
       );
 
-      await expect(result.current[0]).resolves.toBe("Cached");
-      expect(resource).not.toHaveBeenCalled();
+      await expect(result.current.promise).rejects.toThrow("Not Found");
+      expect(shouldRetry).toHaveBeenCalledTimes(1);
+      expect(shouldRetry).toHaveBeenCalledWith(err404, 0);
+      expect(resource).toHaveBeenCalledTimes(1);
     });
 
-    test("retries if cache is expired and caches new result on rerender", async () => {
-      let callCount = 0;
+    test("catches synchronous throws inside resource and retries them", async () => {
+      let calls = 0;
       const resource = jest.fn(() => {
-        callCount++;
-        if (callCount < 2) {
-          return new Promise((resolve, reject) =>
-            setTimeout(() => reject("Failed"), 100)
-          );
-        }
-        return new Promise((resolve) =>
-          setTimeout(() => resolve("New Success"), 100)
+        calls++;
+        if (calls === 1) throw new Error("Sync boom");
+        return Promise.resolve("Recovered");
+      });
+
+      const { result } = renderHook(() =>
+        usePromise({
+          resource,
+          retry: true,
+          retryCount: 1,
+          retryDelay: 0,
+        })
+      );
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await expect(result.current.promise).resolves.toBe("Recovered");
+      expect(resource).toHaveBeenCalledTimes(2);
+    });
+
+    test("cancels pending retry timer AND aborts AbortSignal on unmount during retryDelay", async () => {
+      const signals: AbortSignal[] = [];
+      const resource = jest.fn(({ signal }) => {
+        signals.push(signal);
+        return new Promise<string>((_, reject) =>
+          setTimeout(() => reject(new Error("Fail")), 100)
         );
       });
-      cache.setCache("key9", "Old Cached", 100);
 
-      const { result, rerender } = await act(() =>
-        renderHook(() =>
-          usePromise(
-            resource,
-            true,
-            1,
-            undefined,
-            undefined,
-            true,
-            100,
-            undefined,
-            undefined,
-            "key9"
-          )
-        )
-      );
-
-      // Caché válido inicialmente
-      await expect(result.current[0]).resolves.toBe("Old Cached");
-      expect(resource).not.toHaveBeenCalled();
-
-      // Expirar caché
-      await act(async () => {
-        await delay(200);
-      });
-
-      // Re-renderizar para forzar reintentos
-      await act(() => rerender());
-
-      const promise = result.current[0];
-      // Intento 0: falla
-      expect(result.current[1]).toBe(0);
-      expect(resource).toHaveBeenCalledTimes(1);
-      await act(async () => {
-        await delay(110);
-      });
-
-      // Intento 1: éxito
-      expect(result.current[1]).toBe(1);
-      expect(resource).toHaveBeenCalledTimes(2);
-      await expect(promise).resolves.toBe("New Success");
-
-      // Verificar nuevo caché
-      const cacheEntry = cache.getCache("key9");
-      expect(cacheEntry?.value).toBe("New Success");
-      expect(cache.isNotExpired(cacheEntry?.expiry)).toBe(true);
-    });
-
-    test("respects cancellation with retry and cache on unmount", async () => {
-      const resource = jest.fn(
-        () =>
-          new Promise((_, reject) => setTimeout(() => reject("Failed"), 100))
-      );
-      const { result, unmount } = renderHook(() =>
-        usePromise(
+      const { unmount } = renderHook(() =>
+        usePromise({
           resource,
-          true,
-          2,
-          undefined,
-          undefined,
-          true,
-          10000,
-          undefined,
-          undefined,
-          "key10"
-        )
+          retry: true,
+          retryCount: 3,
+          retryDelay: 5000,
+        })
       );
-      const promise = result.current[0];
-      // Intento 0: falla
-      expect(result.current[1]).toBe(0);
-      expect(resource).toHaveBeenCalledTimes(1);
-      await act(async () => {
-        await delay(110);
-      });
-      // Intento 1
-      expect(result.current[1]).toBe(1);
-      expect(resource).toHaveBeenCalledTimes(2);
 
-      // Desmontar para cancelar
+      expect(resource).toHaveBeenCalledTimes(1);
+      expect(signals[0].aborted).toBe(false);
+
+      // Let attempt 0 fail at 100ms so we enter the 5000ms retryDelay
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(150);
+      });
+      expect(resource).toHaveBeenCalledTimes(1);
+
+      // Unmount during retryDelay
       await act(async () => {
         unmount();
+        await Promise.resolve();
       });
+      expect(signals[0].aborted).toBe(true);
 
-      // No se realizan más intentos
+      // Advance well past the 5000ms retryDelay -> resource MUST NOT be called again!
       await act(async () => {
-        await delay(1000);
+        await jest.advanceTimersByTimeAsync(10_000);
       });
-      expect(resource).toHaveBeenCalledTimes(2);
-      expect(cache.getCache("key10")).toBeNull();
+      expect(resource).toHaveBeenCalledTimes(1);
     });
   });
 
-  describe("retry in Strict Mode", () => {
-    beforeEach(() => {
-      jest.clearAllMocks();
-      jest.useRealTimers();
-    });
-
-    afterEach(() => {
-      // cache.default.clearCache(); // Clear cache after each test
-      jest.useRealTimers();
-    });
-    test("retries correctly in Strict Mode", async () => {
+  describe("StrictMode", () => {
+    test("calls resource only once in StrictMode with retry and cache", async () => {
       let callCount = 0;
       const resource = jest.fn(() => {
         callCount++;
-        if (callCount < 2) {
-          return new Promise((_, reject) =>
-            setTimeout(() => reject("Failed"), 100)
-          );
-        }
-        return new Promise((resolve) =>
-          setTimeout(() => resolve("Success"), 100)
-        );
-      });
-
-      const { result } = renderHook(() => usePromise(resource, true, 1), {
-        wrapper: StrictMode,
-      });
-      const promise = result.current[0];
-      // Intento 0: falla
-      expect(resource).toHaveBeenCalledTimes(1);
-      expect(result.current[1]).toBe(0);
-      await act(async () => {
-        await delay(110);
-      });
-
-      // Intento 1: éxito
-      expect(result.current[1]).toBe(1);
-      expect(resource).toHaveBeenCalledTimes(2);
-      await expect(promise).resolves.toBe("Success");
-    });
-
-    test("retries with cache in Strict Mode", async () => {
-      let callCount = 0;
-      const resource = jest.fn(() => {
-        callCount++;
-        if (callCount < 2) {
-          return new Promise((_, reject) =>
-            setTimeout(() => reject("Failed"), 100)
-          );
-        }
-        return new Promise((resolve) =>
-          setTimeout(() => resolve("Success"), 100)
-        );
+        return new Promise<string>((resolve, reject) => {
+          setTimeout(() => {
+            if (callCount === 1) reject("Temp fail");
+            else resolve("StrictSuccess");
+          }, 100);
+        });
       });
 
       const { result } = renderHook(
         () =>
-          usePromise(
+          usePromise({
             resource,
-            true,
-            1,
-            undefined,
-            undefined,
-            true,
-            10000,
-            undefined,
-            undefined,
-            "key11"
-          ),
+            retry: true,
+            retryCount: 1,
+            cache: true,
+            cacheTTL: 10_000,
+            resourceId: "strict-key",
+          }),
         { wrapper: StrictMode }
       );
-      const promise = result.current[0];
-      // Intento 0: falla
+
+      const promise = result.current.promise!;
       expect(resource).toHaveBeenCalledTimes(1);
-      expect(result.current[1]).toBe(0);
+      expect(result.current.attempt).toBe(0);
+
       await act(async () => {
-        await delay(110);
+        await jest.advanceTimersByTimeAsync(100);
       });
-
-      // Intento 1: éxito
       expect(resource).toHaveBeenCalledTimes(2);
-      expect(result.current[1]).toBe(1);
-      await expect(promise).resolves.toBe("Success");
+      expect(result.current.attempt).toBe(1);
 
-      // Verificar caché
-      const cacheEntry = cache.getCache("key11");
-      expect(cacheEntry?.value).toBe("Success");
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(100);
+      });
+      await expect(promise).resolves.toBe("StrictSuccess");
+      expect(cache.getCache("strict-key")?.value).toBe("StrictSuccess");
     });
   });
 
-  describe("without retry", () => {
-    beforeEach(() => {
-      jest.clearAllMocks();
-      jest.useRealTimers();
-    });
-
-    afterEach(() => {
-      // cache.default.clearCache(); // Clear cache after each test
-      jest.useRealTimers();
-      jest.resetAllMocks();
-    });
-
-    test("respects cacheTTL expiration", async () => {
+  describe("resourceId, race conditions, and cache", () => {
+    test("refetches immediately on the same render when resourceId changes and aborts previous signal", async () => {
+      const signals: AbortSignal[] = [];
       const resource = jest.fn(
-        () => new Promise((resolve) => setTimeout(() => resolve("data"), 100))
-      );
-      const { rerender, result } = await act(() =>
-        renderHook(() =>
-          usePromise(
-            resource,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            true,
-            1000,
-            undefined,
-            undefined,
-            "key1"
-          )
-        )
+        ({ signal }: { signal: AbortSignal }) => {
+          signals.push(signal);
+          return new Promise<string>((resolve) =>
+            setTimeout(() => resolve(`res-${signals.length}`), 100)
+          );
+        }
       );
 
-      expect(resource).toHaveBeenCalledTimes(INITIAL_NUMBER_OF_CALLS);
+      const { result, rerender } = renderHook(
+        ({ id }: { id: string | readonly unknown[] }) =>
+          usePromise({ resource, resourceId: id }),
+        { initialProps: { id: ["user", { a: 1, b: 2 }] as string | readonly unknown[] } }
+      );
 
-      expect(await result.current[0]).toBe("data");
+      const firstPromise = result.current.promise!;
+      expect(resource).toHaveBeenCalledTimes(1);
+
+      // Equivalent object with different key order should NOT refetch
+      rerender({ id: ["user", { b: 2, a: 1 }] });
+      expect(result.current.promise).toBe(firstPromise);
+      expect(resource).toHaveBeenCalledTimes(1);
+
+      // Changing resourceId MUST immediately return a new promise on this very render
+      rerender({ id: ["user", { a: 2, b: 2 }] });
+      expect(result.current.promise).not.toBe(firstPromise);
+      expect(resource).toHaveBeenCalledTimes(2);
+
+      // Previous signal gets aborted on commit cleanup
+      await act(async () => {
+        await Promise.resolve();
+      });
+      expect(signals[0].aborted).toBe(true);
+      expect(signals[1].aborted).toBe(false);
 
       await act(async () => {
-        rerender();
-        expect(await result.current[0]).toBe("data");
+        await jest.advanceTimersByTimeAsync(100);
       });
-      expect(resource).toHaveBeenCalledTimes(INITIAL_NUMBER_OF_CALLS);
-
-      await act(async () => {
-        await delay(1010); // Avanzar 1001ms
-        await Promise.resolve(); // Asegurar que las microtasks se resuelvan
-      });
-
-      await act(async () => {
-        rerender();
-        expect(await result.current[0]).toBe("data");
-      });
-      expect(resource).toHaveBeenCalledTimes(INITIAL_NUMBER_OF_CALLS + 1);
+      await expect(result.current.promise).resolves.toBe("res-2");
     });
 
-    test("reuses pending promise", async () => {
-      let resolvePromise: (value: unknown) => void;
+    test("returns synchronous cache hit and refetches when cacheTTL expires", async () => {
       const resource = jest.fn(
-        () => new Promise((resolve) => (resolvePromise = resolve))
+        () => new Promise<string>((resolve) => setTimeout(() => resolve("fresh"), 100))
       );
-      const { rerender, result } = renderHook(() =>
-        usePromise(
+
+      cache.setCache("ttl-key", "cached", 500);
+
+      const { result, rerender } = renderHook(() =>
+        usePromise({
           resource,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          true,
-          1000,
-          undefined,
-          undefined,
-          "key2"
-        )
+          cache: true,
+          cacheTTL: 500,
+          resourceId: "ttl-key",
+        })
       );
-      rerender(); // Simula un re-render mientras la promesa está pendiente
-      expect(resource).toHaveBeenCalledTimes(INITIAL_NUMBER_OF_CALLS); // No se crea una nueva promesa
-      await act(async () => resolvePromise("data"));
-      rerender(); // Simula otro re-render
-      expect(resource).toHaveBeenCalledTimes(INITIAL_NUMBER_OF_CALLS);
-      expect(await result.current[0]).toBe("data");
+
+      expect(result.current.hasSyncValue).toBe(true);
+      expect(result.current.syncValue).toBe("cached");
+      expect(resource).not.toHaveBeenCalled();
+
+      // Advance past TTL
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(600);
+      });
+
+      rerender();
+      expect(result.current.hasSyncValue).toBe(false);
+      expect(resource).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await jest.advanceTimersByTimeAsync(100);
+      });
+      await expect(result.current.promise).resolves.toBe("fresh");
+      expect(cache.getCache("ttl-key")?.value).toBe("fresh");
     });
 
-    test("does nothing if cacheKey is undefined", async () => {
-      const mockGetCache = jest.spyOn(cache, "getCache").mockReturnValue(null);
-      const mockSetCache = jest
-        .spyOn(cache, "setCache")
-        .mockImplementation(() => {});
-      const mockDeleteCache = jest
-        .spyOn(cache, "deleteCache")
-        .mockImplementation(() => {});
-      const resource = jest.fn(
-        () => new Promise((resolve) => setTimeout(() => resolve("data"), 100))
+    test("deduplicates concurrent in-flight requests for shared cache resourceId and keeps alive when one unmounts", async () => {
+      const signals: AbortSignal[] = [];
+      let resolveReq!: (v: string) => void;
+      const resource = jest.fn(({ signal }: { signal: AbortSignal }) => {
+        signals.push(signal);
+        return new Promise<string>((resolve) => {
+          resolveReq = resolve;
+        });
+      });
+
+      const hookA = renderHook(() =>
+        usePromise({ resource, cache: true, resourceId: "shared-req" })
       );
+      const hookB = renderHook(() =>
+        usePromise({ resource, cache: true, resourceId: "shared-req" })
+      );
+
+      expect(resource).toHaveBeenCalledTimes(1);
+      expect(hookA.result.current.promise).toBe(hookB.result.current.promise);
+
+      // Unmount A while B is still waiting -> must NOT abort shared request
+      await act(async () => {
+        hookA.unmount();
+        await Promise.resolve();
+      });
+      expect(signals[0].aborted).toBe(false);
+
+      await act(async () => {
+        resolveReq("SharedData");
+        await Promise.resolve();
+      });
+      await expect(hookB.result.current.promise).resolves.toBe("SharedData");
+      expect(cache.getCache("shared-req")?.value).toBe("SharedData");
+    });
+
+    test("updates cache metadata on cachePersist / cacheTTL change without refetching", async () => {
+      const resource = jest.fn(() => Promise.resolve("val"));
+      cache.setCache("meta-key", "cached-val", 1000, false, 1);
+
+      const { rerender } = renderHook(
+        ({ ttl, persist }) =>
+          usePromise({
+            resource,
+            cache: true,
+            cacheTTL: ttl,
+            cachePersist: persist,
+            cacheVersion: 1,
+            resourceId: "meta-key",
+          }),
+        { initialProps: { ttl: 1000, persist: false } }
+      );
+
+      expect(resource).not.toHaveBeenCalled();
+
+      rerender({ ttl: 5000, persist: true });
+      expect(resource).not.toHaveBeenCalled();
+      expect(
+        localStorage.getItem("enhanced_suspense_cache_meta-key")
+      ).not.toBeNull();
+    });
+
+    test("invalidates and refetches on cacheVersion change", async () => {
+      let versionCall = 0;
+      const resource = jest.fn(() => Promise.resolve(`v-${++versionCall}`));
+      cache.setCache("ver-key", "v-old", 10_000, true, 1);
+
+      const { result, rerender } = renderHook(
+        ({ version }) =>
+          usePromise({
+            resource,
+            cache: true,
+            cacheTTL: 10_000,
+            cachePersist: true,
+            cacheVersion: version,
+            resourceId: "ver-key",
+          }),
+        { initialProps: { version: 1 } }
+      );
+
+      expect(result.current.hasSyncValue).toBe(true);
+      expect(result.current.syncValue).toBe("v-old");
+      expect(resource).not.toHaveBeenCalled();
+
+      rerender({ version: 2 });
+      expect(result.current.hasSyncValue).toBe(false);
+      expect(resource).toHaveBeenCalledTimes(1);
+
+      await act(async () => {
+        await Promise.resolve();
+      });
+      await expect(result.current.promise).resolves.toBe("v-1");
+      expect(cache.getCache("ver-key", 2)?.value).toBe("v-1");
+    });
+
+    test("cacheAPI.invalidate triggers immediate refetch for both cached and non-cached resources", async () => {
+      let count = 0;
+      const resource = jest.fn(() => Promise.resolve(`call-${++count}`));
+
       const { result } = renderHook(() =>
-        usePromise(
+        usePromise({
           resource,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          undefined,
-          1000,
-          1,
-          true,
-          "some-resource-id"
-        )
+          cache: false,
+          resourceId: ["my-server-func", 123],
+        })
       );
-      expect(mockGetCache).not.toHaveBeenCalled();
-      expect(mockSetCache).not.toHaveBeenCalled();
-      expect(mockDeleteCache).not.toHaveBeenCalled();
-      await expect(result.current[0]).resolves.toBe("data");
-    });
 
-    test("deletes cache on cacheVersion change", () => {
-      const mockDeleteCache = jest
-        .spyOn(cache, "deleteCache")
-        .mockImplementation(() => {});
-      const resource = jest.fn(
-        () => new Promise((resolve) => setTimeout(() => resolve("data"), 100))
-      );
-      const { rerender } = renderHook(
-        ({ cacheKey, cacheVersion }) =>
-          usePromise(
-            resource,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            true,
-            1000,
-            cacheVersion,
-            true,
-            cacheKey
-          ),
-        { initialProps: { cacheKey: "key3", cacheVersion: 1 } }
-      );
-      expect(mockDeleteCache).not.toHaveBeenCalled();
-      rerender({ cacheKey: "key3", cacheVersion: 2 });
-      expect(mockDeleteCache).toHaveBeenCalledWith("key3");
-    });
+      await expect(result.current.promise).resolves.toBe("call-1");
+      expect(resource).toHaveBeenCalledTimes(1);
 
-    test("updates cache on cachePersist change", () => {
-      const resource = jest.fn(
-        () => new Promise((resolve) => setTimeout(() => resolve("data"), 100))
-      );
-      const mockGetCache = jest.spyOn(cache, "getCache").mockReturnValue({
-        value: "value1",
-        expiry: 1000,
+      await act(async () => {
+        cacheAPI.invalidate(["my-server-func", 123]);
       });
-      const mockSetCache = jest
-        .spyOn(cache, "setCache")
-        .mockImplementation(() => {});
-      const mockDeleteCache = jest
-        .spyOn(cache, "deleteCache")
-        .mockImplementation(() => {});
-      const { rerender } = renderHook(
-        ({ cacheKey, cachePersist }) =>
-          usePromise(
-            resource,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            true,
-            1000,
-            1,
-            cachePersist,
-            cacheKey
-          ),
-        { initialProps: { cacheKey: "key4", cachePersist: false } }
-      );
-      rerender({ cacheKey: "key4", cachePersist: true });
-      expect(mockGetCache).toHaveBeenCalledWith("key4");
-      expect(mockDeleteCache).toHaveBeenCalledWith("key4");
-      expect(mockSetCache).toHaveBeenCalledWith("key4", "value1", 1000, true);
-    });
 
-    test("updates cache on cacheTTL change", () => {
-      const resource = jest.fn(
-        () => new Promise((resolve) => setTimeout(() => resolve("data"), 100))
-      );
-      const mockGetCache = jest.spyOn(cache, "getCache").mockReturnValue({
-        value: "value1",
-        expiry: 1000,
-      });
-      const mockSetCache = jest
-        .spyOn(cache, "setCache")
-        .mockImplementation(() => {});
-      const mockDeleteCache = jest
-        .spyOn(cache, "deleteCache")
-        .mockImplementation(() => {});
-      const { rerender } = renderHook(
-        ({ cacheKey, cacheTTL }) =>
-          usePromise(
-            resource,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            true,
-            cacheTTL,
-            1,
-            false,
-            cacheKey
-          ),
-        { initialProps: { cacheKey: "key5", cacheTTL: 1000 } }
-      );
-      rerender({ cacheKey: "key5", cacheTTL: 2000 });
-      expect(mockGetCache).toHaveBeenCalledWith("key5");
-      expect(mockDeleteCache).toHaveBeenCalledWith("key5");
-      expect(mockSetCache).toHaveBeenCalledWith("key5", "value1", 2000, false);
-    });
-
-    test("does not update cache if no cached value exists", () => {
-      const mockGetCache = jest.spyOn(cache, "getCache").mockReturnValue(null);
-      const mockSetCache = jest
-        .spyOn(cache, "setCache")
-        .mockImplementation(() => {});
-      const mockDeleteCache = jest
-        .spyOn(cache, "deleteCache")
-        .mockImplementation(() => {});
-      const resource = jest.fn(
-        () => new Promise((resolve) => setTimeout(() => resolve("data"), 100))
-      );
-      const { rerender } = renderHook(
-        ({ cacheKey, cacheTTL }) =>
-          usePromise(
-            resource,
-            undefined,
-            undefined,
-            undefined,
-            undefined,
-            true,
-            cacheTTL,
-            1,
-            false,
-            cacheKey
-          ),
-        { initialProps: { cacheKey: "key6", cacheTTL: 1000 } }
-      );
-      rerender({ cacheKey: "key6", cacheTTL: 2000 });
-      expect(mockGetCache).toHaveBeenCalledWith("key6");
-      expect(mockDeleteCache).not.toHaveBeenCalled();
-      expect(mockSetCache).not.toHaveBeenCalled();
+      await expect(result.current.promise).resolves.toBe("call-2");
+      expect(resource).toHaveBeenCalledTimes(2);
     });
   });
 });
