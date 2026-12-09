@@ -1,19 +1,33 @@
 {
   "name": "react-enhanced-suspense",
-  "version": "5.0.0",
-  "description": "A React 19 component that enhances React's Suspense with optional features like promise resolution handling, error handling, caching, and more.",
-  "main": "dist/index.js",
-  "module": "dist/esm/index.js",
-  "types": "dist/index.d.ts",
+  "version": "6.0.0",
+  "description": "A React 19 component that enhances React's Suspense with optional features like promise resolution handling, error handling, retries, timeouts, and caching.",
+  "main": "./dist/cjs/index.js",
+  "module": "./dist/esm/index.js",
+  "types": "./dist/cjs/index.d.ts",
+  "sideEffects": false,
+  "files": [
+    "dist",
+    "README.md",
+    "LICENSE.md"
+  ],
   "exports": {
     ".": {
-      "require": "./dist/index.js",
-      "import": "./dist/esm/index.js"
+      "import": {
+        "types": "./dist/esm/index.d.ts",
+        "default": "./dist/esm/index.js"
+      },
+      "require": {
+        "types": "./dist/cjs/index.d.ts",
+        "default": "./dist/cjs/index.js"
+      }
     }
   },
   "scripts": {
     "test": "jest --passWithNoTests",
-    "build": "tsc && tsc -p tsconfig.esm.json"
+    "typecheck": "tsc --noEmit",
+    "build": "tsup && node scripts/postbuild.mjs",
+    "prepublishOnly": "npm run typecheck && npm test && npm run build"
   },
   "keywords": [
     "react",
@@ -36,7 +50,7 @@
     "jest-environment-jsdom": "^29.7.0",
     "ts-jest": "^29.3.2",
     "ts-node": "^10.9.2",
-    "tsc": "^2.0.4",
+    "tsup": "^9.0.0",
     "typescript": "^5.8.2"
   },
   "repository": {

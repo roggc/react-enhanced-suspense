@@ -4,10 +4,22 @@ module.exports = {
   testEnvironment: "jsdom",
   setupFilesAfterEnv: ["<rootDir>/jest-setup.ts"],
   moduleNameMapper: {
-    "^(\\.{1,2}/.*)\\.js$": "$1", // Reescribe .js a .ts/.tsx
+    "^(\\.{1,2}/.*)\\.js$": "$1",
     "\\.(css|less|scss|sass)$": "identity-obj-proxy",
   },
   transform: {
-    "^.+\\.(ts|tsx)$": "ts-jest",
+    "^.+\\.(ts|tsx)$": [
+      "ts-jest",
+      {
+        tsconfig: {
+          rootDir: ".",
+          module: "CommonJS",
+          moduleResolution: "node",
+          jsx: "react-jsx",
+          noEmit: false,
+          types: ["jest", "node", "@testing-library/jest-dom"],
+        },
+      },
+    ],
   },
 };

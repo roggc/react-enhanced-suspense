@@ -1,25 +1,27 @@
 {
   "compilerOptions": {
-    "target": "esnext",
-    "module": "CommonJS",
+    "target": "ES2022",
+    "module": "NodeNext",
+    "moduleResolution": "NodeNext",
     "jsx": "react-jsx",
     "declaration": true,
     "outDir": "./dist",
-    // "rootDir": "./src",
+    "rootDir": "./src",
     "strict": true,
     "esModuleInterop": true,
     "skipLibCheck": true,
     "allowSyntheticDefaultImports": true,
     "noEmitOnError": true,
-    "noEmit": false,
-    "types": ["@testing-library/jest-dom", "node"]
+    "noEmit": true
   },
   "include": ["src/**/*"],
   "exclude": [
     "node_modules",
     "dist",
     "**/*.test.ts",
+    "**/*.test.tsx",
     "**/*.spec.ts",
+    "**/*.spec.tsx",
     "**/__tests__/**",
     "jest-setup.ts"
   ]
