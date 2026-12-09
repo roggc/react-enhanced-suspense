@@ -9,6 +9,7 @@ A zero-dependency React 19 component that enhances React's `Suspense` with decla
 - [Key Features](#key-features)
 - [Usage](#usage)
   - [Async Resource Factory & `resourceId`](#async-resource-factory--resourceid)
+  - [React 19 Server Functions (Dinou, Next.js, etc.)](#react-19-server-functions-dinou-nextjs-etc)
   - [Promise Resolution Handling (`onSuccess`)](#promise-resolution-handling-onsuccess)
   - [React Context as `children`](#react-context-as-children)
   - [Error Handling (`onError` & `onCatch`)](#error-handling-onerror--oncatch)
@@ -69,7 +70,7 @@ Whenever `resourceId` changes, any pending request's `AbortSignal` is aborted an
 - **Configurable Retries**: `retry`, `retryCount`, `retryDelay`, `retryBackoff` (`"linear"`, `"exponential"`, or custom function), `shouldRetry(error, attempt)`, and `onRetryFallback(attempt)`.
 - **Smart Caching & In-Flight Deduplication**: O(1) LRU memory cache, optional `localStorage` persistence (`cachePersist`), persistent `cacheVersion` invalidation across reloads, synchronous cache hits (zero fallback flicker), in-flight request deduplication across sibling components, SSR-safe by default, and reactive `cacheAPI.invalidate(resourceId)`.
 - **Progressive Timeout Fallbacks**: `timeouts` and `timeoutFallbacks` automatically mount only while suspended, stop when resolved, reset on `resourceId` changes, and tolerate inline array literals.
-- **RSC-Compatible Baseline**: When only `fallback`, `children` (non-function), and/or `onSuccess` are passed, it renders as a pure Server Component wrapper.
+- **Drop-In React `Suspense`**: When only `fallback` and/or non-function `children` (and optionally `onSuccess`) are passed, it renders directly as React's native `<Suspense>` with zero hooks and no `"use client"` boundary—working identically in both RSC and RCC.
 
 ## Usage
 
@@ -101,8 +102,42 @@ export default function Orders({ customerId }: { customerId: string }) {
 ```
 
 > **Tip**: Always prefer a factory function `{() => fetchData()}` over creating a `new Promise(...)` directly in render when using `resourceId`, `cache`, or `retry`. A factory ensures the async work only runs when actually needed (never on cache hits or unrelated re-renders).
->
-> **Note on Next.js Server Actions (`"use server"`)**: Next.js sends Server Functions over `POST` and recommends them primarily for mutations rather than initial data fetching. `EnhancedSuspense` works with any promise-returning function (`fetch`, RPC clients, TanStack Start server functions, tRPC, or Server Actions when intentional).
+
+### React 19 Server Functions (Dinou, Next.js, etc.)
+
+`EnhancedSuspense` works with any promise-returning function—including React 19 Server Functions (`"use server"`). Because `AbortSignal` is not serializable across the client/server boundary, you can simply omit `{ signal }` and pass `{() => myServerFunc(arg1, arg2)}`; `EnhancedSuspense` still prevents stale UI race conditions when `resourceId` changes.
+
+#### Example with [Dinou](https://dinou.dev)
+
+In React 19 frameworks like **[Dinou](https://dinou.dev)**, calling Server Functions directly from Client Components inside `<Suspense>` is a first-class pattern—eliminating `useEffect` boilerplate:
+
+```tsx
+"use client";
+
+import Suspense, { cacheAPI } from "react-enhanced-suspense";
+import { addTodo, getTodos } from "@/server-functions/todos";
+
+export default function TodosPage({ filter }: { filter: string }) {
+  async function handleAdd(title: string) {
+    await addTodo(title);
+    // Refetch mounted components watching this resourceId (even without `cache`):
+    cacheAPI.invalidate(["todos", filter]);
+  }
+
+  return (
+    <div>
+      <button onClick={() => handleAdd("Ship v6")}>Add Todo</button>
+      <Suspense fallback="Loading todos..." resourceId={["todos", filter]}>
+        {() => getTodos(filter)}
+      </Suspense>
+    </div>
+  );
+}
+```
+
+#### Note on Next.js Server Actions (`"use server"`)
+
+You **can** wrap Next.js Server Action calls with `EnhancedSuspense` in Client Components as well (`{() => getUserAction(id)}`), since Server Actions return a `Promise`. Keep in mind Next.js-specific caveats: Next.js executes client-invoked Server Actions sequentially over `POST` (without HTTP caching) and recommends using them primarily for mutations, while recommending passing promises from Server Components or calling Route Handlers (`fetch`) for parallel client-side data fetching.
 
 ### Promise Resolution Handling (`onSuccess`)
 
