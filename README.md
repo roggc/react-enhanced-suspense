@@ -403,6 +403,30 @@ export default function Component() {
 
 ### Caching, Deduplication & Invalidation (`cache`, `cacheAPI`)
 
+#### `resourceId` alone vs. `resourceId` + `cache`
+
+Understanding the difference makes it easy to pick the right mode for each resource:
+
+- **Only `resourceId` (without `cache`) — component-scoped stability**:
+  - Prevents re-fetching on unrelated parent re-renders while the component stays mounted, and refetches when `resourceId` changes or `cacheAPI.invalidate(...)` is called.
+  - Once the component unmounts (route/tab switch, closing a modal), its state is gone—remounting fetches fresh data again. Two sibling components using the same `resourceId` also fetch independently.
+- **`resourceId` + `cache` — shared cache across mounts and components**:
+  - **Survives unmounts & navigation**: Switching tabs/routes or reopening a modal renders cached data **synchronously** with zero fallback flicker and zero extra server calls (until `cacheTTL` expires or `cacheAPI.invalidate(...)` is called).
+  - **Instant back-and-forth navigation**: Revisiting a previous key (e.g. pagination `["posts", 1]` → `["posts", 2]` → `["posts", 1]` or toggling filters) serves the cached result immediately.
+  - **In-flight deduplication**: Concurrent mounted components sharing `cache` and the same `resourceId` + `cacheVersion` share a single in-flight request.
+  - **Optional reload persistence (`cachePersist`)**: Survives full page reloads (`F5`) via `localStorage`.
+
+> **Quick rule of thumb**: Use **only `resourceId`** when you always want fresh data upon entering a view; add **`cache` (+ `cacheTTL`)** for data reused across tabs, pages, filters, or sibling components; add **`cachePersist`** only for JSON-serializable data worth keeping across browser reloads.
+
+#### Where cached data is stored
+
+1. **In-memory RAM (`cache` alone — default)**: Stored in an in-memory O(1) LRU `Map`. Survives unmounts and client-side navigation, cleared on page reload. Supports any JS value, including JSX / React Server Components returned by Server Functions (as long as `MAX_CACHE_BYTES` and `cachePersist` are not used).
+2. **RAM + `localStorage` (`cache` + `cachePersist`)**: Written to both memory and `localStorage` under `enhanced_suspense_cache_<resourceId>` as `{ value, expiry, version }`. Reads check RAM first and hydrate from `localStorage` after reloads while validating TTL and `cacheVersion`. Only use with JSON-serializable values (not JSX elements or functions).
+3. **Custom storage (`cacheAPI.setCustomStorage(storage)`)**: Replaces the default storage with any synchronous `CustomCacheStorage` implementation (e.g. `sessionStorage` or a custom store).
+4. **Server / SSR (`typeof window === "undefined"`)**: Default in-memory caching is disabled on the server to prevent cross-user data leaks during SSR. Opt in explicitly with `cacheAPI.setServerCacheEnabled(true)` only if appropriate for your environment.
+
+#### Example
+
 Enable caching by passing `cache` alongside a `resourceId`:
 
 ```tsx
@@ -436,9 +460,7 @@ export default function Profile({ userId }: { userId: string }) {
 ```
 
 - **Synchronous cache hits**: Valid cached values render immediately without flashing `fallback`.
-- **In-flight deduplication**: Concurrent mounted components sharing `cache` and the same `resourceId` + `cacheVersion` share a single in-flight request.
 - **Persistent versioning**: `cacheVersion` is persisted inside `CacheEntry`, so incrementing `cacheVersion` in a new deployment invalidates stale `localStorage` entries on reload.
-- **SSR safety**: Default module-level memory caching is disabled when `typeof window === "undefined"` to prevent cross-user data leaks during SSR. Opt in explicitly with `cacheAPI.setServerCacheEnabled(true)` only if appropriate for your environment.
 
 ### Progressive Timeout Fallbacks (`timeouts`)
 
